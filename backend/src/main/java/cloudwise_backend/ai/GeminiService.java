@@ -7,11 +7,13 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
 import tools.jackson.databind.JsonNode;
@@ -25,6 +27,7 @@ public class GeminiService {
     private final String apiKey;
     private final RestClient restClient;
 
+    @Autowired
     public GeminiService(
             @Value("${openrouter.api-key:}") String configuredApiKey) {
 
@@ -36,26 +39,7 @@ public class GeminiService {
             );
         }
 
-        log.info("OpenRouter API key loaded: true");
-        log.info("OpenRouter API key length: {}", this.apiKey.length());
-        log.info(
-                "OpenRouter API key format valid: {}",
-                this.apiKey.startsWith("sk-or-v1-")
-        );
-
-        try {
-            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] hash = md.digest(this.apiKey.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder();
-            for (byte b : hash) {
-                sb.append(String.format("%02X", b));
-            }
-            String fingerprint = sb.substring(0, 12);
-            log.info("OpenRouter API key fingerprint: {}", fingerprint);
-            log.info("Matches PowerShell fingerprint 206919D7E864: {}", "206919D7E864".equals(fingerprint));
-        } catch (Exception e) {
-            log.warn("Could not calculate fingerprint", e);
-        }
+        log.info("OpenRouter AI service initialized.");
 
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(Duration.ofSeconds(30));
@@ -73,6 +57,16 @@ public class GeminiService {
                         MediaType.APPLICATION_JSON_VALUE
                 )
                 .build();
+    }
+
+    GeminiService(String apiKey, RestClient restClient) {
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException(
+                    "OpenRouter API key is missing. Check OPENROUTER_API_KEY_NEW or OPENROUTER_API_KEY."
+            );
+        }
+        this.apiKey = apiKey.trim();
+        this.restClient = restClient;
     }
 
     private static String resolveApiKey(String configuredKey) {
@@ -179,13 +173,21 @@ public class GeminiService {
                 sufficient billing and utilization data is unavailable."
 
                 ACCURACY RULES:
-                - Treat the supplied inventory and findings as the source
+                - Treat the supplied inventory and backend analytical findings as the source
                   of truth.
-                - Never invent resource IDs, metrics, prices, or savings.
-                - A running instance is not necessarily idle or oversized.
+                - Never invent resource IDs, metrics, prices, currency amounts, or savings.
+                - If estimatedSavings is null or "Savings not estimated", state that savings
+                  were not estimated rather than inventing a figure.
+                - Treat statistical cost anomalies as investigation signals, not proof of waste.
+                - If a forecast or baseline has INSUFFICIENT_DATA status, state explicitly that
+                  reliable predictions could not be generated due to insufficient history.
+                - A running instance with low CPU-only evidence requires further investigation;
+                  never present CPU-only evidence as proof that an instance should be terminated.
                 - An attached volume is not necessarily unused.
-                - An unattached volume needs review; do not assume deletion
-                  is safe.
+                - An unattached volume needs review; never claim it is safe to delete without
+                  owner confirmation and snapshot review.
+                - If the input indicates demoMode=true or synthetic/DEMO data, clearly state that
+                  the findings are simulated for demonstration and not actual AWS billing observations.
                 - If no automated findings are supplied, say so explicitly.
                 - Do not confuse resource counts with issue counts.
                 - Do not claim recommendations have been implemented.
@@ -220,10 +222,7 @@ public class GeminiService {
 
         try {
 
-            log.info("Sending AI explanation request to OpenRouter.");
-            log.info("OpenRouter model: openrouter/free");
-            log.info("API key has surrounding whitespace: {}",
-                    !apiKey.equals(apiKey.trim()));
+            log.info("Sending AI explanation request to OpenRouter (model: openrouter/free).");
 
             JsonNode response = restClient.post()
                     .uri("/chat/completions")
@@ -300,6 +299,14 @@ public class GeminiService {
                     ex.getStatusCode().value(),
                     ex.getResponseBodyAsString()
             );
+
+            throw new IllegalStateException(
+                    "The AI explanation service is temporarily unavailable.",
+                    ex
+            );
+        } catch (RestClientException ex) {
+
+            log.error("OpenRouter request failed due to transport/timeout error: {}", ex.getMessage());
 
             throw new IllegalStateException(
                     "The AI explanation service is temporarily unavailable.",

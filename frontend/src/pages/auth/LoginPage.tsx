@@ -18,6 +18,12 @@ export default function LoginPage() {
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [redirectTo] = useState<string>(() => {
+    const candidate = (location.state as { redirectTo?: unknown } | null)?.redirectTo;
+    return typeof candidate === 'string' && candidate.startsWith('/app/')
+      ? candidate
+      : '/app/overview';
+  });
   const [successMessage, setSuccessMessage] = useState<string | null>(() => {
     const state = location.state as { registered?: boolean; message?: string } | null;
     if (state?.registered || state?.message) {
@@ -96,7 +102,7 @@ export default function LoginPage() {
       if (errorMsg) {
         setServerError(errorMsg);
       } else {
-        navigate('/app/overview');
+        navigate(redirectTo, { replace: true });
       }
     } catch (err) {
       setServerError(
@@ -247,6 +253,7 @@ export default function LoginPage() {
           Don't have an account?{' '}
           <Link
             to="/register"
+            state={redirectTo !== '/app/overview' ? { redirectTo } : undefined}
             className="font-medium text-brand-600 hover:text-brand-500 transition-colors"
           >
             Create an account

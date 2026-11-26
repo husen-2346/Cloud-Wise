@@ -1,12 +1,17 @@
 import { useState, useMemo, useEffect, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useConnections, type ConnectionMetadata } from '../../context/ConnectionsContext';
+import { useAuth } from '../../context/AuthContext';
 import { useEc2Instances } from '../../hooks/useEc2Instances';
 import { useEbsVolumes } from '../../hooks/useEbsVolumes';
 import { useServiceCosts } from '../../hooks/useServiceCosts';
 import { useCpuMetrics } from '../../hooks/useCpuMetrics';
+import { useAnalyticsOverview } from '../../hooks/useAnalyticsOverview';
+import { syncResources, syncCosts } from '../../services/awsApi';
 import { Card } from '../../components/ui/Card';
 import { StatCard } from '../../components/ui/StatCard';
+import { Badge } from '../../components/ui/Badge';
+import { Alert } from '../../components/ui/Alert';
 import { Button } from '../../components/ui/Button';
 import { Select } from '../../components/ui/Select';
 import { EmptyState } from '../../components/ui/EmptyState';
@@ -80,6 +85,8 @@ function getMonthOptions() {
 }
 
 export default function OverviewPage() {
+  const navigate = useNavigate();
+  const { token } = useAuth();
   const { connections, activeConnection, setActive } = useConnections();
 
   // Filter only CONNECTED AWS connections
@@ -183,6 +190,44 @@ export default function OverviewPage() {
     selectedCpuInstanceId,
   );
 
+  const {
+    analytics,
+    isLoading: analyticsLoading,
+    error: analyticsError,
+    refetch: refetchAnalytics,
+  } = useAnalyticsOverview(selectedConnectionId);
+
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+
+  const handleSyncPersistedData = useCallback(async () => {
+    if (!token || !selectedConnectionId || isSyncing) return;
+    setIsSyncing(true);
+    setSyncNotice(null);
+    try {
+      const end = new Date();
+      const start = new Date();
+      start.setDate(end.getDate() - 30);
+      const startStr = start.toISOString().split('T')[0];
+      const endStr = end.toISOString().split('T')[0];
+
+      const [resResult, costResult] = await Promise.all([
+        syncResources(token, selectedConnectionId),
+        syncCosts(token, selectedConnectionId, startStr, endStr),
+      ]);
+      setSyncNotice(
+        `Synced ${resResult.instancesSaved} EC2, ${resResult.volumesSaved} EBS, and ${costResult.costRecordsProcessed} cost record(s).`,
+      );
+      await refetchAnalytics();
+    } catch (err) {
+      setSyncNotice(
+        err instanceof Error ? err.message : 'Failed to synchronize AWS data to database.',
+      );
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [token, selectedConnectionId, isSyncing, refetchAnalytics]);
+
   // Handle Full Page Refresh
   const handleFullRefresh = useCallback(async () => {
     if (isRefreshing || !selectedConnectionId) return;
@@ -195,6 +240,7 @@ export default function OverviewPage() {
         refetchCurrentCosts(true),
         refetchSelectedCosts(true),
         refetchCpu(),
+        refetchAnalytics(),
       ]);
 
       setLastUpdated(
@@ -211,6 +257,7 @@ export default function OverviewPage() {
     refetchCurrentCosts,
     refetchSelectedCosts,
     refetchCpu,
+    refetchAnalytics,
   ]);
 
   // Derived EC2 & EBS counts
@@ -309,11 +356,18 @@ export default function OverviewPage() {
             title="Connect your AWS account"
             description="An active AWS connection is required before infrastructure and cost telemetry can be displayed. Connect using read-only IAM role delegation."
             action={
-              <Link to="/app/connect">
-                <Button variant="primary" size="lg" leftIcon={<Plus size={18} />}>
-                  Connect AWS account
-                </Button>
-              </Link>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <Link to="/app/connect">
+                  <Button variant="primary" size="lg" leftIcon={<Plus size={18} />}>
+                    Connect AWS account
+                  </Button>
+                </Link>
+                <Link to="/app/demo">
+                  <Button variant="secondary" size="lg">
+                    Explore Demo Account
+                  </Button>
+                </Link>
+              </div>
             }
           />
         </Card>
@@ -335,23 +389,28 @@ export default function OverviewPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Account Switcher (Only if > 1 connected accounts) */}
-          {connectedAccounts.length > 1 && (
-            <div className="w-64">
-              <Select
-                id="accountSwitcher"
-                aria-label="Switch AWS Account"
-                value={selectedConnection?.connectionId || ''}
-                onChange={(e) => setActive(Number(e.target.value))}
-              >
-                {connectedAccounts.map((acc) => (
-                  <option key={acc.connectionId} value={acc.connectionId}>
-                    {acc.label || acc.accountId} ({acc.accountId})
-                  </option>
-                ))}
-              </Select>
-            </div>
-          )}
+          {/* Account / Workspace Switcher (Real AWS Accounts + Demo Account) */}
+          <div className="w-64">
+            <Select
+              id="accountSwitcher"
+              aria-label="Switch Workspace or AWS Account"
+              value={selectedConnection?.connectionId || ''}
+              onChange={(e) => {
+                if (e.target.value === 'DEMO') {
+                  navigate('/app/demo');
+                } else {
+                  setActive(Number(e.target.value));
+                }
+              }}
+            >
+              {connectedAccounts.map((acc) => (
+                <option key={acc.connectionId} value={acc.connectionId}>
+                  {acc.label || acc.accountId} ({acc.accountId})
+                </option>
+              ))}
+              <option value="DEMO">Demo Account (Synthetic Data)</option>
+            </Select>
+          </div>
 
           {/* Last Updated Timestamp */}
           <span className="text-xs text-muted select-none">
@@ -455,6 +514,138 @@ export default function OverviewPage() {
           className="border-brand-500/60 shadow-[0_4px_20px_-4px_rgba(10,139,255,0.12)]"
         />
       </div>
+
+      {/* Persisted Analytics Engine Summary */}
+      <Card>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4 pb-3 border-b border-line">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-semibold text-ink">
+                Analytics Engine Summary
+              </h2>
+              {analytics && (
+                <Badge
+                  variant={
+                    analytics.dataAvailability.hasCostData &&
+                    analytics.anomalies.overallStatus === 'EVALUATED'
+                      ? 'connected'
+                      : 'pending'
+                  }
+                >
+                  {analytics.anomalies.overallStatus === 'EVALUATED'
+                    ? 'Evaluated'
+                    : 'Insufficient Data'}
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted mt-0.5">
+              Deterministic analysis over persisted PostgreSQL records (anomalies, forecasts, and recommendations).
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={handleSyncPersistedData}
+              disabled={isSyncing || !selectedConnectionId}
+              leftIcon={
+                <RefreshCw
+                  size={14}
+                  className={isSyncing ? 'animate-spin text-brand-600' : ''}
+                />
+              }
+            >
+              {isSyncing ? 'Syncing...' : 'Sync AWS Data'}
+            </Button>
+            <Link to="/app/insights">
+              <Button variant="primary" size="md">
+                View Insights
+              </Button>
+            </Link>
+          </div>
+        </div>
+
+        {syncNotice && (
+          <Alert variant="info" className="mb-4" onClose={() => setSyncNotice(null)}>
+            {syncNotice}
+          </Alert>
+        )}
+
+        {analyticsLoading ? (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <Skeleton height="64px" />
+            <Skeleton height="64px" />
+            <Skeleton height="64px" />
+            <Skeleton height="64px" />
+          </div>
+        ) : analyticsError ? (
+          <Alert variant="error" title="Analytics unavailable">
+            <div className="flex items-center justify-between gap-3">
+              <span>{analyticsError}</span>
+              <Button variant="secondary" size="md" onClick={refetchAnalytics}>
+                Retry
+              </Button>
+            </div>
+          </Alert>
+        ) : analytics ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-line bg-app p-3">
+                <p className="text-xs text-muted">Cost Records Analyzed</p>
+                <p className="mt-1 text-xl font-semibold text-ink font-mono">
+                  {analytics.dataAvailability.costRecordCount}
+                </p>
+                <p className="text-[11px] text-muted mt-0.5">
+                  {analytics.dataAvailability.hasCostData ? 'Persisted in DB' : 'No persisted costs'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-app p-3">
+                <p className="text-xs text-muted">Service Groups</p>
+                <p className="mt-1 text-xl font-semibold text-ink font-mono">
+                  {analytics.dataAvailability.distinctServiceGroups}
+                </p>
+                <p className="text-[11px] text-muted mt-0.5">Isolated by service & currency</p>
+              </div>
+              <div className="rounded-xl border border-line bg-app p-3">
+                <p className="text-xs text-muted">Detected Anomalies</p>
+                <p className="mt-1 text-xl font-semibold text-ink font-mono">
+                  {analytics.anomalies.overallStatus === 'EVALUATED'
+                    ? analytics.anomalies.totalAnomalies
+                    : '—'}
+                </p>
+                <p className="text-[11px] text-muted mt-0.5">
+                  {analytics.anomalies.overallStatus === 'EVALUATED'
+                    ? 'Modified Z-score (MAD)'
+                    : 'Insufficient baseline'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-app p-3">
+                <p className="text-xs text-muted">Recommendations</p>
+                <p className="mt-1 text-xl font-semibold text-ink font-mono">
+                  {analytics.recommendations.evaluationStatus === 'EVALUATED'
+                    ? analytics.recommendations.recommendations.length
+                    : '—'}
+                </p>
+                <p className="text-[11px] text-muted mt-0.5">
+                  {analytics.recommendations.evaluationStatus === 'EVALUATED'
+                    ? 'Evidence-grounded'
+                    : 'Sync resources or metrics'}
+                </p>
+              </div>
+            </div>
+
+            {(!analytics.dataAvailability.hasCostData ||
+              !analytics.dataAvailability.hasResourceInventory ||
+              !analytics.dataAvailability.hasMetricTelemetry) && (
+              <Alert variant="warning" title="Partial or missing persisted data">
+                {analytics.dataAvailability.summaryMessage} Click <strong>Sync AWS Data</strong> to persist
+                recent EC2/EBS inventory and Cost Explorer records for analytical evaluation.
+              </Alert>
+            )}
+          </div>
+        ) : null}
+      </Card>
 
       {/* Main Charts Grid: CPU Utilization (left) + Cost by Service (right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

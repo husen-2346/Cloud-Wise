@@ -9,6 +9,7 @@ import {
   BarChart3,
   Sparkles,
   History,
+  FlaskConical,
   Settings,
   Cloud,
   LogOut,
@@ -51,6 +52,7 @@ const navItems: NavItem[] = [
   { label: 'Cost & Usage', to: '/app/cost', icon: BarChart3 },
   { label: 'AI Insights', to: '/app/insights', icon: Sparkles },
   { label: 'History', to: '/app/history', icon: History },
+  { label: 'Demo Mode', to: '/app/demo', icon: FlaskConical },
 ];
 
 interface SidebarContentProps {
@@ -62,7 +64,7 @@ function SidebarContent({ onItemClick }: SidebarContentProps) {
     <div className="flex flex-col h-full bg-surface border-r border-line p-5">
       {/* Brand Header */}
       <div className="pb-6 border-b border-line">
-        <Link to="/app/overview" className="block" onClick={onItemClick}>
+        <Link to="/" className="block" onClick={onItemClick}>
           <Logo size="md" />
         </Link>
       </div>
@@ -220,7 +222,9 @@ export function AppShell({ children }: AppShellProps) {
             >
               <Menu size={22} />
             </button>
-            <Logo size="sm" iconOnly />
+            <Link to="/" aria-label="Go to CloudWise home" className="inline-flex">
+              <Logo size="sm" iconOnly />
+            </Link>
           </div>
 
           <div className="hidden lg:block">

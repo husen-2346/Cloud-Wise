@@ -12,6 +12,8 @@ import java.util.Optional;
 public interface AwsMetricRecordRepository
                 extends JpaRepository<AwsMetricRecord, Long> {
 
+        List<AwsMetricRecord> findAllByConnectionId(Long connectionId);
+
         List<AwsMetricRecord> findAllByConnectionIdAndResourceIdAndMetricNameAndTimestampBetween(
                         Long connectionId,
                         String resourceId,

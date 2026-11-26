@@ -1,0 +1,1 @@
+sn.overview().anomalies().serviceGroups().forEach(g - - -= + g.service() + "," + e.date() + "," + e.result().actualCost() + ","median= + e.result().historicalMedian() + ","mad= + e.result().mad() + ","z= + e.result().modifiedZScore()))); 

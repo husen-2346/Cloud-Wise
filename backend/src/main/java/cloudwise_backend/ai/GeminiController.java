@@ -32,7 +32,6 @@ public class GeminiController {
         }
 
         String explanation = geminiService.explain(context);
-         System.out.println("AI CONTROLLER REACHED");
         return ResponseEntity.ok(
                 Map.of("explanation", explanation)
         );

@@ -9,6 +9,8 @@ import {
   ShieldCheck,
   CheckCircle2,
   Cpu,
+  TrendingUp,
+  RefreshCw,
 } from 'lucide-react';
 import { PageHeader } from '../../components/layout/PageHeader';
 import { Card } from '../../components/ui/Card';
@@ -21,29 +23,52 @@ import { CopyField } from '../../components/ui/CopyField';
 import { MarkdownContent } from '../../components/common/MarkdownContent';
 import { useAuth } from '../../context/AuthContext';
 import { useConnections } from '../../context/ConnectionsContext';
+import { syncResources, syncCosts } from '../../services/awsApi';
 import {
-  fetchEc2Instances,
-  fetchEbsVolumes,
-  fetchCpuMetrics,
-  type Ec2InstanceResponse,
-  type EbsVolumeResponse,
-} from '../../services/awsApi';
+  fetchAnalyticsOverview,
+  type AnalyticsOverviewResponse,
+  type OptimizationRecommendation,
+} from '../../services/analyticsApi';
 import { explainAnalysis } from '../../services/aiApi';
 import { exportCsv } from '../../utils/exportCsv';
 import {
   type Finding,
   type AnalysisRecord,
+  type Severity,
   saveAnalysisRecord,
 } from '../../types/analysis';
 
 const ANALYSIS_STAGES = [
   'Idle',
-  'Fetching resources',
-  'Scanning compute',
-  'Reviewing storage',
-  'Analysing cost',
-  'Preparing report',
+  'Fetching backend analytics',
+  'Evaluating recommendations',
+  'Generating AI explanation',
 ];
+
+function mapPriorityToSeverity(priority: OptimizationRecommendation['priority']): Severity {
+  if (priority === 'HIGH') return 'High';
+  if (priority === 'MEDIUM') return 'Medium';
+  return 'Low';
+}
+
+function formatSavings(rec: OptimizationRecommendation): string {
+  if (rec.estimatedSavings !== null && rec.estimatedSavings !== undefined && rec.currency) {
+    return `${rec.estimatedSavings.toFixed(2)} ${rec.currency}`;
+  }
+  return 'Savings not estimated';
+}
+
+function formatCategoryLabel(category: OptimizationRecommendation['category']): string {
+  return category.replace(/_/g, ' ');
+}
+
+interface InsightsSnapshot {
+  overview: AnalyticsOverviewResponse;
+  aiExplanation?: string;
+  aiError?: string;
+  displayDate: string;
+  id: string;
+}
 
 export default function InsightsPage() {
   const navigate = useNavigate();
@@ -51,131 +76,62 @@ export default function InsightsPage() {
   const { activeConnection, connections, setActive } = useConnections();
 
   const [isRunning, setIsRunning] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [stage, setStage] = useState(0);
   const [progress, setProgress] = useState(0);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
-  const [currentRecord, setCurrentRecord] = useState<AnalysisRecord | null>(null);
-  const [filterSeverity, setFilterSeverity] = useState<'All' | 'High' | 'Medium' | 'Low'>('All');
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<InsightsSnapshot | null>(null);
+  const [filterPriority, setFilterPriority] = useState<'All' | 'HIGH' | 'MEDIUM' | 'LOW'>('All');
+
+  async function handleSyncBeforeAnalysis() {
+    if (!token || !activeConnection || isSyncing || isRunning) return;
+    setIsSyncing(true);
+    setSyncNotice(null);
+    setErrorNotice(null);
+    try {
+      const end = new Date();
+      const start = new Date();
+      start.setDate(end.getDate() - 30);
+      const startStr = start.toISOString().split('T')[0];
+      const endStr = end.toISOString().split('T')[0];
+
+      const [resResult, costResult] = await Promise.all([
+        syncResources(token, activeConnection.connectionId),
+        syncCosts(token, activeConnection.connectionId, startStr, endStr),
+      ]);
+      setSyncNotice(
+        `Synced ${resResult.instancesSaved} EC2, ${resResult.volumesSaved} EBS, and ${costResult.costRecordsProcessed} cost record(s) to PostgreSQL.`,
+      );
+    } catch (err) {
+      setErrorNotice(err instanceof Error ? err.message : 'Failed to synchronize AWS data.');
+    } finally {
+      setIsSyncing(false);
+    }
+  }
 
   async function runAnalysis() {
     if (!token || !activeConnection || isRunning) return;
 
     setIsRunning(true);
     setErrorNotice(null);
-    setProgress(10);
-    setStage(1); // Fetching resources
+    setProgress(20);
+    setStage(1);
 
     const connectionId = activeConnection.connectionId;
     const accountLabel = activeConnection.accountId || activeConnection.label || `AWS-${connectionId}`;
 
-    let ec2List: Ec2InstanceResponse[];
-    let ebsList: EbsVolumeResponse[];
-    const generatedFindings: Finding[] = [];
-
     try {
-      // Stage 1: Fetching resources
-      const [instances, volumes] = await Promise.all([
-        fetchEc2Instances(token, connectionId),
-        fetchEbsVolumes(token, connectionId),
-      ]);
+      // Stage 1: Fetch deterministic backend analytics overview
+      const overview = await fetchAnalyticsOverview(token, connectionId);
 
-      ec2List = instances || [];
-      ebsList = volumes || [];
-
-      // Stage 2: Scanning compute
+      // Stage 2: Review backend recommendations & anomalies
       setStage(2);
-      setProgress(35);
-
-      // Check running EC2 instances for potential under-utilization
-      const runningInstances = ec2List.filter(
-        (i) => i.state.toLowerCase() === 'running',
-      );
-
-      // Check CloudWatch CPU for up to 3 running instances to avoid excessive API requests
-      const instancesToCheck = runningInstances.slice(0, 3);
-      const now = new Date();
-      const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-
-      for (const inst of instancesToCheck) {
-        try {
-          const metrics = await fetchCpuMetrics(
-            token,
-            connectionId,
-            inst.instanceId,
-            sevenDaysAgo.toISOString(),
-            now.toISOString(),
-          );
-
-          const validPoints = (metrics || []).filter(
-            (m) => m.average !== null && m.average !== undefined,
-          );
-
-          if (validPoints.length >= 6) {
-            const sum = validPoints.reduce((acc, m) => acc + (m.average ?? 0), 0);
-            const avg = sum / validPoints.length;
-
-            if (avg < 10) {
-              generatedFindings.push({
-                id: `ec2-util-${inst.instanceId}`,
-                title: 'Potentially under-utilized instance',
-                resourceId: inst.instanceId,
-                resourceType: 'EC2',
-                severity: 'Low',
-                savings: 'Savings not estimated',
-                description: `Instance ${inst.instanceId} (${inst.instanceType}) has maintained an average CPU utilization of ${avg.toFixed(1)}% over the monitored period.`,
-                recommendation:
-                  'Review workload requirements. Consider rightsizing to a smaller instance type within the same family or scheduling shutdown during off-peak hours.',
-                evidence: `Average CPU: ${avg.toFixed(1)}% across ${validPoints.length} datapoints over 7 days.`,
-                icon: 'server',
-              });
-            }
-          }
-        } catch {
-          // If telemetry is unavailable, we do not invent utilization metrics
-        }
-      }
-
-      // Stage 3: Reviewing storage
-      setStage(3);
       setProgress(60);
 
-      // Check unattached EBS volumes
-      const unattachedVolumes = ebsList.filter(
-        (v) => v.state.toLowerCase() === 'available',
-      );
-
-      unattachedVolumes.forEach((volume, idx) => {
-        generatedFindings.push({
-          id: `ebs-unattached-${volume.volumeId}-${idx}`,
-          title: 'Unattached EBS volume',
-          resourceId: volume.volumeId,
-          resourceType: 'EBS',
-          severity: 'Medium',
-          savings: 'Savings not estimated',
-          description: `This ${volume.sizeGiB} GiB ${volume.volumeType} volume is currently available and not attached to any EC2 instance.`,
-          recommendation:
-            'Confirm the volume is not needed for recovery. Create a snapshot if required, then delete the unattached volume to avoid unnecessary storage fees.',
-          evidence: `State: available, Type: ${volume.volumeType}, Size: ${volume.sizeGiB} GiB, AZ: ${volume.availabilityZone}.`,
-          icon: 'storage',
-        });
-      });
-
-      // Stage 4: Analysing cost
-      setStage(4);
-      setProgress(80);
-
-      // Note cost constraint: Cost Explorer service spend evaluated as context without fabricating projections
-      const constraints = [
-        'Use only the supplied inventory and findings as evidence.',
-        'No billing data is available or verified savings model attached.',
-        'Do not invent costs, savings estimates, ROI, or financial projections.',
-        'Always state "Savings not estimated" for any potential monetary gain.',
-        'Distinguish confirmed facts from potential optimization opportunities.',
-      ];
-
-      // Stage 5: Preparing report & AI Explanation
-      setStage(5);
-      setProgress(90);
+      // Stage 3: Request grounded OpenRouter AI explanation
+      setStage(3);
+      setProgress(85);
 
       let aiExplanation = '';
       let aiError = '';
@@ -183,100 +139,128 @@ export default function InsightsPage() {
       try {
         const aiContext = JSON.stringify({
           account: accountLabel,
-          ec2Instances: ec2List.map((i) => ({
-            instanceId: i.instanceId,
-            type: i.instanceType,
-            state: i.state,
-            az: i.availabilityZone,
+          dataAvailability: overview.dataAvailability,
+          anomalies: {
+            overallStatus: overview.anomalies.overallStatus,
+            totalAnomalies: overview.anomalies.totalAnomalies,
+            message: overview.anomalies.message,
+          },
+          forecast: {
+            overallStatus: overview.forecast.overallStatus,
+            method: overview.forecast.method,
+            message: overview.forecast.message,
+          },
+          recommendations: overview.recommendations.recommendations.map((r) => ({
+            category: r.category,
+            service: r.service,
+            resourceId: r.resourceId,
+            title: r.title,
+            priority: r.priority,
+            confidence: r.confidence,
+            reason: r.reason,
+            evidence: r.evidence,
+            suggestedAction: r.suggestedAction,
+            estimatedSavings: formatSavings(r),
           })),
-          ebsVolumes: ebsList.map((v) => ({
-            volumeId: v.volumeId,
-            sizeGiB: v.sizeGiB,
-            type: v.volumeType,
-            state: v.state,
-          })),
-          findings: generatedFindings.map((f) => ({
-            title: f.title,
-            resourceId: f.resourceId,
-            severity: f.severity,
-            description: f.description,
-            recommendation: f.recommendation,
-            savings: f.savings,
-          })),
-          constraints,
+          constraints: [
+            'Use only the supplied backend analytical findings and dataAvailability as the source of truth.',
+            'Do not invent costs, savings estimates, anomaly scores, or forecast predictions.',
+            'Clearly note insufficient data where dataAvailability indicates missing costs, resources, or metrics.',
+          ],
         });
 
         const aiResponse = await explainAnalysis(token, aiContext);
         aiExplanation = aiResponse.explanation?.trim() || '';
       } catch (err) {
         aiError =
-          err instanceof Error
-            ? err.message
-            : 'AI explanation is temporarily unavailable.';
+          err instanceof Error ? err.message : 'AI explanation is temporarily unavailable.';
       }
 
-      const record: AnalysisRecord = {
-        id: `analysis-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-        displayDate: new Intl.DateTimeFormat('en-US', {
-          month: 'short',
-          day: 'numeric',
-          year: 'numeric',
-          hour: 'numeric',
-          minute: '2-digit',
-        }).format(new Date()),
-        connectionId,
-        accountId: activeConnection.accountId,
-        roleArn: activeConnection.roleArn,
-        resourcesScanned: ec2List.length + ebsList.length,
-        ec2Count: ec2List.length,
-        ebsCount: ebsList.length,
-        findings: generatedFindings,
+      const now = new Date();
+      const displayDate = new Intl.DateTimeFormat('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(now);
+      const id = `analysis-${Date.now()}`;
+
+      setSnapshot({
+        overview,
         aiExplanation: aiExplanation || undefined,
         aiError: aiError || undefined,
-        status: aiError ? 'Partial' : 'Completed',
-        persistedLocally: true,
-      };
+        displayDate,
+        id,
+      });
 
-      setCurrentRecord(record);
+      // Save compatibility record for HistoryPage
       if (user?.email) {
-        saveAnalysisRecord(user.email, record);
+        const findings: Finding[] = overview.recommendations.recommendations.map((r, idx) => ({
+          id: `${r.category}-${r.resourceId || r.service}-${idx}`,
+          title: r.title,
+          resourceId: r.resourceId || r.service,
+          resourceType: r.service.toUpperCase().includes('EBS') ? 'EBS' : 'EC2',
+          severity: mapPriorityToSeverity(r.priority),
+          savings: formatSavings(r),
+          description: r.description,
+          recommendation: r.suggestedAction,
+          evidence: r.evidence,
+        }));
+
+        const historyRecord: AnalysisRecord = {
+          id,
+          timestamp: now.toISOString(),
+          displayDate,
+          connectionId,
+          accountId: activeConnection.accountId,
+          roleArn: activeConnection.roleArn,
+          resourcesScanned: overview.dataAvailability.resourceCount,
+          ec2Count: overview.dataAvailability.resourceCount,
+          ebsCount: 0,
+          findings,
+          aiExplanation: aiExplanation || undefined,
+          aiError: aiError || undefined,
+          status: aiError ? 'Partial' : 'Completed',
+          persistedLocally: true,
+        };
+        saveAnalysisRecord(user.email, historyRecord);
       }
 
       setProgress(100);
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Failed to complete resource scan and analysis.';
-      setErrorNotice(msg);
+      setErrorNotice(
+        err instanceof Error ? err.message : 'Failed to load backend analytics.',
+      );
     } finally {
       setIsRunning(false);
     }
   }
 
+  const recommendations = snapshot?.overview.recommendations.recommendations ?? [];
+  const filteredRecommendations = recommendations.filter((r) =>
+    filterPriority === 'All' ? true : r.priority === filterPriority,
+  );
+
   const handleExportCsv = () => {
-    if (!currentRecord || currentRecord.findings.length === 0) return;
+    if (!snapshot || recommendations.length === 0) return;
 
     exportCsv(
-      `cloudwise-findings-${currentRecord.id}.csv`,
+      `cloudwise-recommendations-${snapshot.id}.csv`,
       [
-        { header: 'Finding Title', key: 'title' },
-        { header: 'Resource ID', key: 'resourceId' },
-        { header: 'Resource Type', key: 'resourceType' },
-        { header: 'Severity', key: 'severity' },
-        { header: 'Estimated Savings', key: 'savings' },
-        { header: 'Description', key: 'description' },
-        { header: 'Recommendation', key: 'recommendation' },
-        { header: 'Evidence', key: (r) => r.evidence || '' },
+        { header: 'Category', key: 'category' },
+        { header: 'Service', key: 'service' },
+        { header: 'Resource ID', key: (r) => r.resourceId || 'Service-level' },
+        { header: 'Priority', key: 'priority' },
+        { header: 'Confidence', key: 'confidence' },
+        { header: 'Estimated Savings', key: (r) => formatSavings(r) },
+        { header: 'Reason', key: 'reason' },
+        { header: 'Evidence', key: 'evidence' },
+        { header: 'Suggested Action', key: 'suggestedAction' },
       ],
-      currentRecord.findings,
+      recommendations,
     );
   };
-
-  const filteredFindings = currentRecord?.findings.filter((f) =>
-    filterSeverity === 'All' ? true : f.severity === filterSeverity,
-  );
 
   const headerActions = (
     <div className="flex flex-wrap items-center gap-3">
@@ -286,7 +270,10 @@ export default function InsightsPage() {
             id="insightsAccountSelect"
             aria-label="Select AWS Account"
             value={activeConnection?.connectionId || ''}
-            onChange={(e) => setActive(Number(e.target.value))}
+            onChange={(e) => {
+              setActive(Number(e.target.value));
+              setSnapshot(null);
+            }}
             disabled={isRunning}
           >
             {connections.map((c) => (
@@ -303,6 +290,18 @@ export default function InsightsPage() {
       ) : null}
 
       <Button
+        variant="secondary"
+        size="md"
+        onClick={handleSyncBeforeAnalysis}
+        disabled={!activeConnection || isSyncing || isRunning}
+        leftIcon={
+          <RefreshCw size={14} className={isSyncing ? 'animate-spin text-brand-600' : ''} />
+        }
+      >
+        {isSyncing ? 'Syncing...' : 'Sync AWS Data'}
+      </Button>
+
+      <Button
         variant="primary"
         size="md"
         onClick={runAnalysis}
@@ -312,11 +311,7 @@ export default function InsightsPage() {
         {isRunning ? 'Analyzing...' : 'Run Analysis'}
       </Button>
 
-      <Button
-        variant="secondary"
-        size="md"
-        onClick={() => navigate('/app/history')}
-      >
+      <Button variant="secondary" size="md" onClick={() => navigate('/app/history')}>
         <History className="h-4 w-4 mr-1.5" />
         History
       </Button>
@@ -326,8 +321,8 @@ export default function InsightsPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="AI Insights"
-        subtitle="Grounded analysis and optimization opportunities based on live AWS inventory and telemetry."
+        title="Optimization Insights"
+        subtitle="Evidence-based recommendations and AI explanations powered by the CloudWise backend analytics engine."
         actions={headerActions}
       />
 
@@ -335,7 +330,7 @@ export default function InsightsPage() {
         <Card>
           <EmptyState
             title="No connected AWS account"
-            description="To generate evidence-based AI insights, connect an active AWS account using an IAM role."
+            description="Connect an active AWS account using an IAM role to run backend optimization analysis."
             action={
               <Button variant="primary" size="md" onClick={() => navigate('/app/connect/aws')}>
                 Connect AWS Account
@@ -345,13 +340,18 @@ export default function InsightsPage() {
         </Card>
       ) : (
         <>
+          {syncNotice && (
+            <Alert variant="info" onClose={() => setSyncNotice(null)}>
+              {syncNotice}
+            </Alert>
+          )}
+
           {errorNotice && (
             <Alert variant="error" title="Analysis Notice">
               {errorNotice}
             </Alert>
           )}
 
-          {/* Progress / Running state indicator */}
           {isRunning && (
             <Card className="border-brand-300 bg-gradient-to-r from-tint/50 to-surface">
               <div className="space-y-3 py-2">
@@ -359,7 +359,7 @@ export default function InsightsPage() {
                   <span className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 animate-spin text-brand-500" />
                     <span>
-                      Stage {stage} of 5: <strong>{ANALYSIS_STAGES[stage]}</strong>
+                      Stage {stage} of 3: <strong>{ANALYSIS_STAGES[stage]}</strong>
                     </span>
                   </span>
                   <span className="text-muted">{progress}%</span>
@@ -370,56 +370,72 @@ export default function InsightsPage() {
                     style={{ width: `${progress}%` }}
                   />
                 </div>
-                <p className="text-xs text-muted">
-                  Auditing live compute and storage resources. Findings are strictly grounded in live AWS inventory.
-                </p>
               </div>
             </Card>
           )}
 
-          {/* If analysis has run and record exists */}
-          {currentRecord ? (
+          {snapshot ? (
             <div className="space-y-6">
               {/* Summary KPIs */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <Card>
-                  <p className="text-xs font-medium text-muted">Resources Scanned</p>
+                  <p className="text-xs font-medium text-muted">Persisted Resources</p>
                   <p className="mt-1 text-2xl font-bold text-ink">
-                    {currentRecord.resourcesScanned}
+                    {snapshot.overview.dataAvailability.resourceCount}
                   </p>
                   <p className="mt-1 text-xs text-muted">
-                    {currentRecord.ec2Count} EC2 · {currentRecord.ebsCount} EBS
+                    {snapshot.overview.dataAvailability.metricRecordCount} CPU metric datapoints
                   </p>
                 </Card>
 
                 <Card>
-                  <p className="text-xs font-medium text-muted">Optimization Findings</p>
+                  <p className="text-xs font-medium text-muted">Cost Records</p>
                   <p className="mt-1 text-2xl font-bold text-ink">
-                    {currentRecord.findings.length}
+                    {snapshot.overview.dataAvailability.costRecordCount}
                   </p>
                   <p className="mt-1 text-xs text-muted">
-                    {currentRecord.findings.filter((f) => f.severity === 'Medium').length} Medium ·{' '}
-                    {currentRecord.findings.filter((f) => f.severity === 'Low').length} Low
+                    {snapshot.overview.anomalies.totalAnomalies} detected anomaly(s)
                   </p>
                 </Card>
 
                 <Card>
-                  <p className="text-xs font-medium text-muted">Telemetry Status</p>
-                  <div className="mt-1 flex items-center gap-1.5">
-                    <ShieldCheck className="h-5 w-5 text-success" />
-                    <span className="text-base font-semibold text-ink">Verified Data</span>
-                  </div>
-                  <p className="mt-1 text-xs text-muted">No fabricated metrics</p>
+                  <p className="text-xs font-medium text-muted">Recommendations</p>
+                  <p className="mt-1 text-2xl font-bold text-ink">{recommendations.length}</p>
+                  <p className="mt-1 text-xs text-muted">
+                    Status: {snapshot.overview.recommendations.evaluationStatus}
+                  </p>
                 </Card>
 
                 <Card>
                   <p className="text-xs font-medium text-muted">Financial Impact</p>
                   <p className="mt-1 text-base font-semibold text-ink">
-                    Savings not estimated
+                    {(() => {
+                      const withSavings = recommendations.filter(
+                        (r) => r.estimatedSavings !== null && r.currency,
+                      );
+                      if (withSavings.length === 0) return 'Savings not estimated';
+                      const currencies = new Set(withSavings.map((r) => r.currency));
+                      if (currencies.size > 1) return 'Multiple currencies';
+                      const total = withSavings.reduce(
+                        (sum, r) => sum + (r.estimatedSavings ?? 0),
+                        0,
+                      );
+                      const curr = withSavings[0].currency;
+                      return `${total.toFixed(2)} ${curr}`;
+                    })()}
                   </p>
-                  <p className="mt-1 text-xs text-muted">Awaiting verified billing model</p>
+                  <p className="mt-1 text-xs text-muted">
+                    Backend never fabricates unverified savings
+                  </p>
                 </Card>
               </div>
+
+              {snapshot.overview.recommendations.evaluationStatus === 'INSUFFICIENT_DATA' && (
+                <Alert variant="warning" title="Insufficient persisted data">
+                  {snapshot.overview.recommendations.message} Click <strong>Sync AWS Data</strong> above to
+                  persist resources and costs into PostgreSQL, then run analysis again.
+                </Alert>
+              )}
 
               {/* AI Explanation Section */}
               <Card className="border-brand-300/70 shadow-sm">
@@ -430,119 +446,134 @@ export default function InsightsPage() {
                     </div>
                     <div>
                       <h3 className="text-sm font-semibold text-ink">
-                        AI Analysis & Grounded Explanation
+                        AI Explanation of Backend Findings
                       </h3>
                       <p className="text-xs text-muted">
-                        Generated by Gemini based strictly on live inventory and findings evidence
+                        Explains deterministic backend recommendations without inventing calculations
                       </p>
                     </div>
                   </div>
-                  <Badge variant={currentRecord.aiExplanation ? 'in-use' : 'pending'}>
-                    {currentRecord.aiExplanation ? 'AI Grounded' : 'AI Notice'}
+                  <Badge variant={snapshot.aiExplanation ? 'in-use' : 'pending'}>
+                    {snapshot.aiExplanation ? 'AI Grounded' : 'AI Notice'}
                   </Badge>
                 </div>
 
                 <div className="pt-4">
-                  {currentRecord.aiExplanation ? (
-                    <MarkdownContent content={currentRecord.aiExplanation} />
-                  ) : currentRecord.aiError ? (
+                  {snapshot.aiExplanation ? (
+                    <MarkdownContent content={snapshot.aiExplanation} />
+                  ) : snapshot.aiError ? (
                     <Alert variant="warning" title="AI explanation temporarily unavailable">
-                      <p className="text-xs">
-                        {currentRecord.aiError}
-                      </p>
+                      <p className="text-xs">{snapshot.aiError}</p>
                       <p className="mt-1 text-xs text-muted">
-                        All rule-based findings below remain completely operational and grounded in your live AWS data.
+                        All backend optimization recommendations below remain fully grounded.
                       </p>
                     </Alert>
                   ) : (
-                    <p className="text-xs text-muted">No AI explanation recorded for this run.</p>
+                    <p className="text-xs text-muted">No AI explanation recorded.</p>
                   )}
                 </div>
               </Card>
 
-              {/* Rule-based Findings Section */}
+              {/* Backend Recommendations List */}
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <h3 className="text-base font-semibold text-ink">
-                      Optimization Findings ({currentRecord.findings.length})
+                      Optimization Recommendations ({recommendations.length})
                     </h3>
                     <span className="rounded-full bg-tint px-2 py-0.5 text-xs font-medium text-brand-600">
-                      Evidence-Grounded
+                      Backend Engine
                     </span>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="flex rounded-xl border border-line bg-surface p-0.5 text-xs shadow-xs">
-                      {(['All', 'Medium', 'Low'] as const).map((sev) => (
+                      {(['All', 'HIGH', 'MEDIUM', 'LOW'] as const).map((prio) => (
                         <button
-                          key={sev}
+                          key={prio}
                           type="button"
-                          onClick={() => setFilterSeverity(sev)}
+                          onClick={() => setFilterPriority(prio)}
                           className={`rounded-lg px-2.5 py-1 font-medium transition-colors ${
-                            filterSeverity === sev
+                            filterPriority === prio
                               ? 'bg-brand-500 text-white'
                               : 'text-muted hover:text-ink'
                           }`}
                         >
-                          {sev}
+                          {prio}
                         </button>
                       ))}
                     </div>
 
-                    {currentRecord.findings.length > 0 && (
+                    {recommendations.length > 0 && (
                       <Button variant="secondary" size="md" onClick={handleExportCsv}>
                         <Download className="h-4 w-4 mr-1.5" />
-                        Export Findings CSV
+                        Export CSV
                       </Button>
                     )}
                   </div>
                 </div>
 
-                {filteredFindings && filteredFindings.length > 0 ? (
+                {filteredRecommendations.length > 0 ? (
                   <div className="space-y-3">
-                    {filteredFindings.map((finding) => (
-                      <Card key={finding.id} className="transition-all hover:border-brand-300">
+                    {filteredRecommendations.map((rec, idx) => (
+                      <Card
+                        key={`${rec.category}-${rec.resourceId || rec.service}-${idx}`}
+                        className="transition-all hover:border-brand-300"
+                      >
                         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                           <div className="flex items-start gap-3">
                             <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-tint text-brand-600">
-                              {finding.resourceType === 'EC2' ? (
-                                <Server className="h-5 w-5" />
-                              ) : (
+                              {rec.category === 'COST_ANOMALY_INVESTIGATION' ? (
+                                <TrendingUp className="h-5 w-5" />
+                              ) : rec.category === 'UNATTACHED_STORAGE' ? (
                                 <HardDrive className="h-5 w-5" />
+                              ) : (
+                                <Server className="h-5 w-5" />
                               )}
                             </div>
-                            <div>
+                            <div className="space-y-1.5">
                               <div className="flex flex-wrap items-center gap-2">
-                                <h4 className="text-sm font-semibold text-ink">
-                                  {finding.title}
-                                </h4>
+                                <h4 className="text-sm font-semibold text-ink">{rec.title}</h4>
                                 <Badge
                                   variant={
-                                    finding.severity === 'High'
+                                    rec.priority === 'HIGH'
                                       ? 'failed'
-                                      : finding.severity === 'Medium'
+                                      : rec.priority === 'MEDIUM'
                                         ? 'pending'
                                         : 'stopped'
                                   }
                                 >
-                                  {finding.severity}
+                                  {rec.priority}
+                                </Badge>
+                                <Badge
+                                  variant={
+                                    rec.confidence === 'VERIFIED' ? 'connected' : 'in-use'
+                                  }
+                                >
+                                  {rec.confidence}
                                 </Badge>
                                 <span className="rounded-md bg-app px-2 py-0.5 text-[11px] font-medium text-muted">
-                                  {finding.savings}
+                                  {formatCategoryLabel(rec.category)} · {rec.service}
+                                </span>
+                                <span className="rounded-md bg-app px-2 py-0.5 text-[11px] font-medium text-muted">
+                                  {formatSavings(rec)}
                                 </span>
                               </div>
 
-                              <p className="mt-1.5 text-xs text-body leading-relaxed">
-                                {finding.description}
+                              <p className="text-xs text-body leading-relaxed">{rec.description}</p>
+                              <p className="text-xs text-muted">
+                                <strong className="text-ink">Reason:</strong> {rec.reason}
+                              </p>
+                              <p className="text-xs text-muted font-mono">
+                                <strong className="font-sans text-ink">Evidence:</strong> {rec.evidence}
                               </p>
 
-                              <div className="mt-3 rounded-xl border border-line/80 bg-app p-2.5 text-xs">
+                              <div className="mt-2 rounded-xl border border-line/80 bg-app p-2.5 text-xs">
                                 <div className="flex items-start gap-1.5">
                                   <CheckCircle2 className="h-4 w-4 shrink-0 text-brand-600 mt-0.5" />
                                   <span className="text-ink">
-                                    <strong className="font-semibold">Recommended Action:</strong>{' '}
-                                    {finding.recommendation}
+                                    <strong className="font-semibold">Suggested Action:</strong>{' '}
+                                    {rec.suggestedAction}
                                   </span>
                                 </div>
                               </div>
@@ -550,7 +581,13 @@ export default function InsightsPage() {
                           </div>
 
                           <div className="shrink-0 self-start sm:self-auto">
-                            <CopyField value={finding.resourceId} label="Resource ID" />
+                            {rec.resourceId ? (
+                              <CopyField value={rec.resourceId} label="Resource ID" />
+                            ) : (
+                              <span className="rounded-md border border-line bg-app px-2.5 py-1 text-xs text-muted">
+                                Service-level
+                              </span>
+                            )}
                           </div>
                         </div>
                       </Card>
@@ -561,10 +598,12 @@ export default function InsightsPage() {
                     <div className="py-8 text-center">
                       <ShieldCheck className="mx-auto h-8 w-8 text-success" />
                       <p className="mt-2 text-sm font-medium text-ink">
-                        No findings match this filter
+                        {recommendations.length === 0
+                          ? 'No optimization issues triggered'
+                          : 'No recommendations match this priority filter'}
                       </p>
                       <p className="mt-1 text-xs text-muted">
-                        All scanned resources satisfy the active audit criteria.
+                        {snapshot.overview.recommendations.message}
                       </p>
                     </div>
                   </Card>
@@ -572,7 +611,6 @@ export default function InsightsPage() {
               </div>
             </div>
           ) : (
-            /* Pre-run overview guidance */
             <Card>
               <div className="py-12 text-center max-w-xl mx-auto space-y-4">
                 <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-tint text-brand-600 shadow-sm">
@@ -580,11 +618,11 @@ export default function InsightsPage() {
                 </div>
                 <div>
                   <h3 className="text-lg font-semibold text-ink">
-                    Audit Your AWS Cloud Resources
+                    Run Backend Optimization & Anomaly Analysis
                   </h3>
                   <p className="mt-1.5 text-sm text-muted">
-                    Click <strong>Run Analysis</strong> above to inspect your connected AWS account.
-                    CloudWise will examine EC2 instances and EBS volumes, detect unattached storage or low compute utilization, and provide a verified AI explanation.
+                    Click <strong>Run Analysis</strong> above to evaluate persisted EC2/EBS inventory,
+                    CloudWatch CPU history, and cost anomalies on the backend.
                   </p>
                 </div>
 
@@ -592,15 +630,15 @@ export default function InsightsPage() {
                   <div className="flex items-start gap-2.5 rounded-xl border border-line bg-app p-3">
                     <HardDrive className="h-5 w-5 shrink-0 text-brand-500 mt-0.5" />
                     <div className="text-xs">
-                      <p className="font-semibold text-ink">Storage Waste Audit</p>
-                      <p className="text-muted">Flags unattached EBS volumes in `available` state.</p>
+                      <p className="font-semibold text-ink">Storage & Stopped EC2</p>
+                      <p className="text-muted">Flags unattached EBS volumes and stopped instances.</p>
                     </div>
                   </div>
                   <div className="flex items-start gap-2.5 rounded-xl border border-line bg-app p-3">
                     <Cpu className="h-5 w-5 shrink-0 text-brand-500 mt-0.5" />
                     <div className="text-xs">
-                      <p className="font-semibold text-ink">Compute Utilization</p>
-                      <p className="text-muted">Checks 7-day CloudWatch CPU average for low utilization.</p>
+                      <p className="font-semibold text-ink">Utilization & Anomalies</p>
+                      <p className="text-muted">Requires sufficient CPU history and cost baselines.</p>
                     </div>
                   </div>
                 </div>

@@ -1,5 +1,5 @@
 import { useState, type FormEvent, type ChangeEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { Mail, Lock, User, ArrowRight } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { AuthLayout } from '../../components/layout/AuthLayout';
@@ -12,6 +12,13 @@ import { PasswordStrength } from './components/PasswordStrength';
 export default function RegisterPage() {
   const { handleRegisterSuccess } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [redirectTo] = useState<string>(() => {
+    const candidate = (location.state as { redirectTo?: unknown } | null)?.redirectTo;
+    return typeof candidate === 'string' && candidate.startsWith('/app/')
+      ? candidate
+      : '/app/overview';
+  });
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -116,6 +123,7 @@ export default function RegisterPage() {
           state: {
             registered: true,
             message: 'Account created. Sign in to continue.',
+            ...(redirectTo !== '/app/overview' ? { redirectTo } : {}),
           },
         });
       }
@@ -257,6 +265,7 @@ export default function RegisterPage() {
           Already have an account?{' '}
           <Link
             to="/login"
+            state={redirectTo !== '/app/overview' ? { redirectTo } : undefined}
             className="font-medium text-brand-600 hover:text-brand-500 transition-colors"
           >
             Sign in

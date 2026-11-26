@@ -379,3 +379,22 @@ Next:
 3. Write and test code manually.
 4. Verify each task before proceeding.
 5. Update this tracker only when work has actually been completed.
+
+### Anomaly Detection Module — Completed
+
+**Status:** Implemented and test-verified.
+
+- Implemented historical baseline anomaly detection using Rolling Median and Median Absolute Deviation (MAD).
+- Added Modified Z-score calculation with a configurable threshold.
+- Implemented a currency-aware tolerance fallback for zero-MAD baselines.
+- Added validation for duplicate dates, inconsistent currencies, invalid currency codes, and insufficient historical observations.
+- Ensured the target observation is excluded from its historical baseline.
+- Added severity classification and explanatory messages.
+- Verified baseline-window boundaries, current-day exclusion, and severity thresholds.
+
+**Testing:**
+- Anomaly detection tests: 18 passed.
+- Full backend tests: 24 run, 0 failures, 0 errors, 1 skipped.
+- Maven result: `BUILD SUCCESS`.
+
+**Next:** Design the cost forecasting module. Evaluate historical data requirements and forecasting approaches before implementation.

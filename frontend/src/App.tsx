@@ -25,6 +25,7 @@ import EbsPage from './pages/app/EbsPage';
 import CostPage from './pages/app/CostPage';
 import InsightsPage from './pages/app/InsightsPage';
 import HistoryPage from './pages/app/HistoryPage';
+import DemoPage from './pages/app/DemoPage';
 import SettingsPage from './pages/app/SettingsPage';
 import NotFoundPage from './pages/NotFoundPage';
 
@@ -65,6 +66,7 @@ export default function App() {
                 <Route path="cost" element={<CostPage />} />
                 <Route path="insights" element={<InsightsPage />} />
                 <Route path="history" element={<HistoryPage />} />
+                <Route path="demo" element={<DemoPage />} />
                 <Route path="settings" element={<SettingsPage />} />
               </Route>
             </Route>

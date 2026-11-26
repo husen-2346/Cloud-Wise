@@ -12,6 +12,8 @@ import java.util.Optional;
 public interface AwsCostRecordRepository
         extends JpaRepository<AwsCostRecord, Long> {
 
+    List<AwsCostRecord> findAllByConnectionId(Long connectionId);
+
     List<AwsCostRecord> findAllByConnectionIdAndCostDateBetween(
             Long connectionId,
             LocalDate startDate,

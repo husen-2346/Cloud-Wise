@@ -1,7 +1,7 @@
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../../context/AuthContext';
 import { Button } from '../../../components/ui/Button';
-import { Cloud, ArrowRight } from 'lucide-react';
+import { Cloud, ArrowRight, FlaskConical } from 'lucide-react';
 
 export function HeroSection() {
   const { isAuthenticated } = useAuth();
@@ -12,6 +12,14 @@ export function HeroSection() {
       navigate('/app/connect');
     } else {
       navigate('/register');
+    }
+  };
+
+  const handleExploreDemoClick = () => {
+    if (isAuthenticated) {
+      navigate('/app/demo');
+    } else {
+      navigate('/login', { state: { redirectTo: '/app/demo' } });
     }
   };
 
@@ -62,6 +70,15 @@ export function HeroSection() {
             className="shadow-[0_10px_28px_-8px_rgba(10,139,255,0.55)] px-8 font-medium text-base hover:shadow-[0_14px_34px_-6px_rgba(10,139,255,0.65)] transition-all duration-200"
           >
             Connect your cloud account
+          </Button>
+          <Button
+            variant="secondary"
+            size="lg"
+            onClick={handleExploreDemoClick}
+            leftIcon={<FlaskConical size={18} className="text-brand-600" />}
+            className="px-7 font-medium text-base"
+          >
+            Explore Demo
           </Button>
         </div>
       </div>

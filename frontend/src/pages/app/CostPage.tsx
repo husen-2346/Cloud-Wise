@@ -1,12 +1,17 @@
 import { useState, useMemo, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnections } from '../../context/ConnectionsContext';
+import { useAuth } from '../../context/AuthContext';
 import { useServiceCosts } from '../../hooks/useServiceCosts';
-import { type CostExplorerResponse } from '../../services/awsApi';
+import { useAnalyticsOverview } from '../../hooks/useAnalyticsOverview';
+import { syncCosts, type CostExplorerResponse } from '../../services/awsApi';
+import type { ForecastMethod } from '../../services/analyticsApi';
 import { exportCsv, type CsvColumn } from '../../utils/exportCsv';
 import { PageHeader } from '../../components/layout/PageHeader';
 import { Card } from '../../components/ui/Card';
 import { StatCard } from '../../components/ui/StatCard';
+import { Badge } from '../../components/ui/Badge';
+import { Alert } from '../../components/ui/Alert';
 import { Button } from '../../components/ui/Button';
 import { Select } from '../../components/ui/Select';
 import { Table, type TableColumn } from '../../components/ui/Table';
@@ -27,6 +32,8 @@ import {
 import {
   BarChart,
   Bar,
+  AreaChart,
+  Area,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -95,6 +102,7 @@ interface ServiceSummaryRow extends Record<string, unknown> {
 }
 
 export default function CostPage() {
+  const { token } = useAuth();
   const { connections, activeConnection } = useConnections();
 
   const connectedAccounts = useMemo(
@@ -123,16 +131,113 @@ export default function CostPage() {
     endDate,
   );
 
+  const [forecastMethod, setForecastMethod] = useState<ForecastMethod>('SEASONAL_NAIVE');
+  const [forecastHorizon, setForecastHorizon] = useState<number>(7);
+  const [selectedForecastServiceKey, setSelectedForecastServiceKey] = useState<string>('');
+  const [isSyncingCosts, setIsSyncingCosts] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
+  const {
+    analytics,
+    isLoading: analyticsLoading,
+    error: analyticsError,
+    refetch: refetchAnalytics,
+  } = useAnalyticsOverview(
+    selectedConnection?.connectionId ?? null,
+    forecastMethod,
+    forecastHorizon,
+  );
+
+  const handleSyncCostsToDb = useCallback(async () => {
+    if (!token || !selectedConnection?.connectionId || isSyncingCosts) return;
+    setIsSyncingCosts(true);
+    setSyncMessage(null);
+    try {
+      const res = await syncCosts(token, selectedConnection.connectionId, startDate, endDate);
+      setSyncMessage(`Synchronized ${res.costRecordsProcessed} cost record(s) to PostgreSQL.`);
+      await refetchAnalytics();
+    } catch (err) {
+      setSyncMessage(err instanceof Error ? err.message : 'Failed to sync cost records.');
+    } finally {
+      setIsSyncingCosts(false);
+    }
+  }, [token, selectedConnection, startDate, endDate, isSyncingCosts, refetchAnalytics]);
+
+  const forecastGroups = useMemo(
+    () => analytics?.forecast.serviceGroups ?? [],
+    [analytics],
+  );
+
+  const activeForecastGroup = useMemo(() => {
+    if (forecastGroups.length === 0) return null;
+    const match = forecastGroups.find(
+      (g) => `${g.service}::${g.currency}` === selectedForecastServiceKey,
+    );
+    return match || forecastGroups[0];
+  }, [forecastGroups, selectedForecastServiceKey]);
+
+  const forecastChartData = useMemo(() => {
+    if (!activeForecastGroup || activeForecastGroup.forecast.status !== 'FORECASTED') {
+      return [];
+    }
+    return activeForecastGroup.forecast.points.map((pt) => ({
+      date: pt.date,
+      displayDate: new Date(pt.date + 'T00:00:00').toLocaleDateString([], {
+        month: 'short',
+        day: 'numeric',
+      }),
+      predictedCost: Number(pt.predictedCost),
+      currency: pt.currency,
+    }));
+  }, [activeForecastGroup]);
+
+  const detectedAnomalies = useMemo(() => {
+    if (!analytics) return [];
+    const rows: Array<{
+      key: string;
+      service: string;
+      currency: string;
+      date: string;
+      actualCost: number;
+      historicalMedian: number;
+      mad: number;
+      modifiedZScore: number | null;
+      severity: string;
+      status: string;
+      message: string;
+    }> = [];
+    analytics.anomalies.serviceGroups.forEach((group) => {
+      group.evaluations.forEach((ev) => {
+        if (ev.status === 'EVALUATED' && ev.result?.anomaly) {
+          rows.push({
+            key: `${group.service}-${group.currency}-${ev.date}`,
+            service: group.service,
+            currency: ev.result.currency,
+            date: ev.date,
+            actualCost: ev.result.actualCost,
+            historicalMedian: ev.result.historicalMedian,
+            mad: ev.result.mad,
+            modifiedZScore: ev.result.modifiedZScore,
+            severity: ev.result.severity,
+            status: ev.status,
+            message: ev.result.message,
+          });
+        }
+      });
+    });
+    return rows;
+  }, [analytics]);
+
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      await refetch(true);
+      await Promise.all([refetch(true), refetchAnalytics()]);
     } finally {
       setIsRefreshing(false);
     }
-  }, [refetch]);
+  }, [refetch, refetchAnalytics]);
 
   // KPI Calculations
   const { totalSpend, topService, dailyAverage, distinctServicesCount, costUnit } =
@@ -589,6 +694,255 @@ export default function CostPage() {
         <Info size={15} className="text-brand-500 shrink-0" />
         <span>Cost Explorer data can lag by up to a day.</span>
       </div>
+
+      {/* Cost Forecasting Section (Persisted PostgreSQL Analytics) */}
+      <Card>
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-4 pb-3 border-b border-line">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-semibold text-ink">
+                Cost Forecast (Persisted History)
+              </h2>
+              {analytics && (
+                <Badge
+                  variant={
+                    analytics.forecast.overallStatus === 'FORECASTED' ? 'connected' : 'pending'
+                  }
+                >
+                  {analytics.forecast.overallStatus}
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted mt-0.5">
+              Deterministic time-series predictions computed from persisted PostgreSQL cost records.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-48">
+              <Select
+                id="forecastMethodSelect"
+                aria-label="Forecast Method"
+                value={forecastMethod}
+                onChange={(e) => setForecastMethod(e.target.value as ForecastMethod)}
+              >
+                <option value="SEASONAL_NAIVE">Seasonal Naive (7-day)</option>
+                <option value="HOLT_WINTERS_ADDITIVE">Holt-Winters Additive (7-day)</option>
+              </Select>
+            </div>
+            <div className="w-32">
+              <Select
+                id="forecastHorizonSelect"
+                aria-label="Forecast Horizon"
+                value={forecastHorizon}
+                onChange={(e) => setForecastHorizon(Number(e.target.value))}
+              >
+                <option value={7}>7 days</option>
+                <option value={14}>14 days</option>
+                <option value={30}>30 days</option>
+              </Select>
+            </div>
+            {forecastGroups.length > 1 && (
+              <div className="w-48">
+                <Select
+                  id="forecastServiceSelect"
+                  aria-label="Select Service Group"
+                  value={
+                    activeForecastGroup
+                      ? `${activeForecastGroup.service}::${activeForecastGroup.currency}`
+                      : ''
+                  }
+                  onChange={(e) => setSelectedForecastServiceKey(e.target.value)}
+                >
+                  {forecastGroups.map((g) => (
+                    <option
+                      key={`${g.service}::${g.currency}`}
+                      value={`${g.service}::${g.currency}`}
+                    >
+                      {g.service} ({g.currency})
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={handleSyncCostsToDb}
+              disabled={isSyncingCosts || !selectedConnection}
+              leftIcon={
+                <RefreshCw
+                  size={14}
+                  className={isSyncingCosts ? 'animate-spin text-brand-600' : ''}
+                />
+              }
+            >
+              {isSyncingCosts ? 'Syncing...' : 'Sync Costs to DB'}
+            </Button>
+          </div>
+        </div>
+
+        {syncMessage && (
+          <Alert variant="info" className="mb-4" onClose={() => setSyncMessage(null)}>
+            {syncMessage}
+          </Alert>
+        )}
+
+        {analyticsLoading ? (
+          <Skeleton height="220px" width="100%" />
+        ) : analyticsError ? (
+          <Alert variant="error" title="Forecast unavailable">
+            <div className="flex items-center justify-between gap-3">
+              <span>{analyticsError}</span>
+              <Button variant="secondary" size="md" onClick={refetchAnalytics}>
+                Retry
+              </Button>
+            </div>
+          </Alert>
+        ) : !analytics || forecastGroups.length === 0 ? (
+          <EmptyState
+            icon={<TrendingUp size={24} />}
+            title="No persisted cost records for forecasting"
+            description="Analytics operate on persisted PostgreSQL data. Click 'Sync Costs to DB' above to persist Cost Explorer history first."
+          />
+        ) : activeForecastGroup && activeForecastGroup.forecast.status === 'INSUFFICIENT_DATA' ? (
+          <Alert variant="warning" title={`Insufficient Data — ${activeForecastGroup.service} (${activeForecastGroup.currency})`}>
+            {activeForecastGroup.forecast.message} No forecast points were fabricated.
+          </Alert>
+        ) : activeForecastGroup && forecastChartData.length > 0 ? (
+          <div className="space-y-3">
+            <p className="text-xs text-muted">
+              Service: <strong className="text-ink">{activeForecastGroup.service}</strong> · Currency:{' '}
+              <strong className="text-ink">{activeForecastGroup.currency}</strong> · Observations:{' '}
+              <strong className="text-ink">{activeForecastGroup.observationCount}</strong>
+            </p>
+            <div className="h-72 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart
+                  data={forecastChartData}
+                  margin={{ top: 10, right: 16, left: 10, bottom: 10 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
+                  <XAxis
+                    dataKey="displayDate"
+                    tick={{ fill: '#64748B', fontSize: 11 }}
+                    axisLine={{ stroke: '#CBD5E1' }}
+                  />
+                  <YAxis
+                    tick={{ fill: '#64748B', fontSize: 11 }}
+                    axisLine={{ stroke: '#CBD5E1' }}
+                    tickFormatter={(v) => `${v} ${activeForecastGroup.currency}`}
+                  />
+                  <Tooltip
+                    content={({ active, payload }) => {
+                      if (active && payload && payload.length) {
+                        const row = payload[0].payload;
+                        return (
+                          <div className="bg-surface/95 backdrop-blur-md px-3 py-2 rounded-xl border border-line shadow-card text-xs">
+                            <p className="text-muted">{row.date}</p>
+                            <p className="font-semibold text-brand-600 font-mono mt-0.5">
+                              {Number(row.predictedCost).toFixed(2)} {row.currency}
+                            </p>
+                          </div>
+                        );
+                      }
+                      return null;
+                    }}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="predictedCost"
+                    stroke="#0A8BFF"
+                    strokeWidth={2}
+                    fill="#0A8BFF"
+                    fillOpacity={0.14}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        ) : null}
+      </Card>
+
+      {/* Cost Anomaly Detection Section */}
+      <Card>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 pb-3 border-b border-line">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-semibold text-ink">
+                Detected Cost Anomalies
+              </h2>
+              {analytics && (
+                <Badge
+                  variant={
+                    analytics.anomalies.overallStatus === 'EVALUATED'
+                      ? analytics.anomalies.totalAnomalies > 0
+                        ? 'failed'
+                        : 'connected'
+                      : 'pending'
+                  }
+                >
+                  {analytics.anomalies.overallStatus}
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-muted mt-0.5">
+              Rolling Median + MAD Modified Z-score analysis isolated per service and currency.
+            </p>
+          </div>
+        </div>
+
+        {analyticsLoading ? (
+          <Skeleton height="120px" width="100%" />
+        ) : analyticsError ? (
+          <Alert variant="error" title="Anomaly detection unavailable">
+            {analyticsError}
+          </Alert>
+        ) : !analytics || analytics.anomalies.overallStatus === 'INSUFFICIENT_DATA' ? (
+          <Alert variant="warning" title="Insufficient baseline for anomaly detection">
+            {analytics?.anomalies.message ||
+              'Sync at least 8 days of daily cost records per service to establish a 7-day minimum baseline.'}
+          </Alert>
+        ) : detectedAnomalies.length === 0 ? (
+          <Alert variant="success" title="No anomalies detected">
+            {analytics.anomalies.message} All evaluated daily cost observations fall within normal historical variance.
+          </Alert>
+        ) : (
+          <div className="space-y-3">
+            {detectedAnomalies.map((item) => (
+              <div
+                key={item.key}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-line bg-app p-3.5 text-xs"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-ink text-sm">{item.service}</span>
+                    <Badge
+                      variant={
+                        item.severity === 'HIGH'
+                          ? 'failed'
+                          : item.severity === 'MEDIUM'
+                            ? 'pending'
+                            : 'in-use'
+                      }
+                    >
+                      {item.severity}
+                    </Badge>
+                    <Badge variant="connected">{item.status}</Badge>
+                    <span className="font-mono text-muted">{item.date}</span>
+                  </div>
+                  <p className="text-body">{item.message}</p>
+                  <p className="text-muted font-mono">
+                    Observed: {item.actualCost} {item.currency} · Baseline Median: {item.historicalMedian}{' '}
+                    {item.currency} · MAD: {item.mad} · Modified Z-Score:{' '}
+                    {item.modifiedZScore !== null ? item.modifiedZScore.toFixed(2) : 'N/A (zero-MAD)'}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
     </div>
   );
 }
