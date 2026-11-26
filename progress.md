@@ -308,3 +308,74 @@ Next:
 - Runtime tested against customer AWS account 024899754500.
 - Verified one EC2 instance and one EBS volume persisted in PostgreSQL.
 - Repeated synchronization and confirmed no duplicate records were created.
+
+# CloudWise Analytical Engine — Progress Tracker
+
+## Overall Status
+- [ ] Analytical engine implementation
+- [ ] Backend integration
+- [ ] Frontend integration
+- [ ] End-to-end testing
+- [ ] Deployment
+
+## Phase 1: Data Understanding and Preparation
+- [ ] Inspect existing PostgreSQL entities and repositories
+- [ ] Verify available AWS cost history
+- [ ] Verify CloudWatch metric history
+- [ ] Identify data quality issues
+- [ ] Define analytical engine input structure
+
+## Phase 2: Anomaly Detection
+- [ ] Understand historical baseline
+- [ ] Implement Rolling Median
+- [ ] Implement Median Absolute Deviation (MAD)
+- [ ] Calculate modified Z-scores
+- [ ] Handle edge cases
+- [ ] Test anomaly detection
+
+## Phase 3: Cost Forecasting
+- [ ] Understand time-series forecasting
+- [ ] Implement Seasonal Naive forecasting
+- [ ] Implement additive Holt-Winters
+- [ ] Evaluate forecast accuracy
+
+## Phase 4: Optimization Recommendations
+- [ ] Analyze EC2 resources
+- [ ] Analyze EBS resources
+- [ ] Implement optimization rules
+- [ ] Calculate potential savings
+- [ ] Validate recommendations
+
+## Phase 5: Evaluation and Testing
+- [ ] Test with controlled datasets
+- [ ] Evaluate anomaly detection
+- [ ] Evaluate forecasting
+- [ ] Test edge cases
+
+## Phase 6: Backend and AI Integration
+- [ ] Integrate analytical services with Spring Boot
+- [ ] Create analysis REST APIs
+- [ ] Integrate OpenRouter explanations
+- [ ] Verify result accuracy and API responses
+
+## Phase 7: Frontend Integration
+- [ ] Connect React dashboard to analysis APIs
+- [ ] Display anomalies
+- [ ] Display cost forecasts
+- [ ] Display optimization recommendations
+- [ ] Test complete workflow
+
+## Deployment
+- [ ] Select suitable free hosting services
+- [ ] Configure production environment variables
+- [ ] Deploy PostgreSQL
+- [ ] Deploy Spring Boot backend
+- [ ] Deploy React frontend
+- [ ] Perform production verification
+
+## Working Rules
+1. Complete one task at a time.
+2. Understand the concept before implementing it.
+3. Write and test code manually.
+4. Verify each task before proceeding.
+5. Update this tracker only when work has actually been completed.
