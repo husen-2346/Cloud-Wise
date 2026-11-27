@@ -31,10 +31,20 @@ public class GeminiController {
             );
         }
 
-        String explanation = geminiService.explain(context);
-        return ResponseEntity.ok(
-                Map.of("explanation", explanation)
-        );
+        try {
+            String explanation = geminiService.explain(context);
+            return ResponseEntity.ok(
+                    Map.of("explanation", explanation)
+            );
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body(
+                    Map.of("error", ex.getMessage())
+            );
+        } catch (IllegalStateException ex) {
+            return ResponseEntity.status(503).body(
+                    Map.of("error", ex.getMessage())
+            );
+        }
 
     
     }

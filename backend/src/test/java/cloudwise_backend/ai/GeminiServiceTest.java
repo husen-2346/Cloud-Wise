@@ -113,11 +113,15 @@ class GeminiServiceTest {
     }
 
     @Test
-    @DisplayName("3. Rate limits (429) and invalid key (401) throw controlled exception without leaking key")
+    @DisplayName("3. Rate limits (429) retry once and throw controlled 503-mapped exception if still failing")
     void testProviderHttpErrorHandling() {
         RestClient.Builder builder = RestClient.builder().baseUrl("https://openrouter.ai/api/v1");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
 
+        server.expect(requestTo("https://openrouter.ai/api/v1/chat/completions"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS)
+                        .body("{\"error\":\"rate limit exceeded\"}")
+                        .contentType(MediaType.APPLICATION_JSON));
         server.expect(requestTo("https://openrouter.ai/api/v1/chat/completions"))
                 .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS)
                         .body("{\"error\":\"rate limit exceeded\"}")
@@ -130,10 +134,42 @@ class GeminiServiceTest {
         assertEquals("The AI explanation service is temporarily unavailable.", ex.getMessage());
         assertFalse(ex.getMessage().contains("sk-or-v1-secret-value"));
         server.verify();
+
+        // Controller maps IllegalStateException to 503 JSON {"error": "..."}
+        GeminiController controller = new GeminiController(new GeminiService("sk-or-v1-secret-value", builder.build()) {
+            @Override
+            public String explain(String context) {
+                throw new IllegalStateException("The AI explanation service is temporarily unavailable.");
+            }
+        });
+        ResponseEntity<Map<String, String>> errResp = controller.explain(Map.of("context", "EC2 i-123"));
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, errResp.getStatusCode());
+        assertEquals("The AI explanation service is temporarily unavailable.", errResp.getBody().get("error"));
     }
 
     @Test
-    @DisplayName("4. Transport timeouts throw controlled exception without crashing")
+    @DisplayName("4. Transient 429 on first attempt recovers on automatic retry")
+    void testRetryRecoversFromTransientRateLimit() {
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://openrouter.ai/api/v1");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        server.expect(requestTo("https://openrouter.ai/api/v1/chat/completions"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS)
+                        .body("{\"error\":\"rate limit\"}")
+                        .contentType(MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://openrouter.ai/api/v1/chat/completions"))
+                .andRespond(withSuccess("{\"choices\":[{\"message\":{\"content\":\"Grounded explanation recovered on retry.\"}}]}",
+                        MediaType.APPLICATION_JSON));
+
+        GeminiService service = new GeminiService("sk-or-v1-secret-value", builder.build());
+        String result = service.explain("EC2 i-123");
+
+        assertEquals("Grounded explanation recovered on retry.", result);
+        server.verify();
+    }
+
+    @Test
+    @DisplayName("5. Transport timeouts throw controlled exception without crashing")
     void testTimeoutHandling() {
         RestClient.Builder builder = RestClient.builder()
                 .baseUrl("https://openrouter.ai/api/v1")
@@ -149,11 +185,13 @@ class GeminiServiceTest {
     }
 
     @Test
-    @DisplayName("5. Empty choices or provider error JSON produces controlled exception")
+    @DisplayName("6. Empty choices after retry produces controlled exception")
     void testEmptyChoicesAndErrorJson() {
         RestClient.Builder builder = RestClient.builder().baseUrl("https://openrouter.ai/api/v1");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
 
+        server.expect(requestTo("https://openrouter.ai/api/v1/chat/completions"))
+                .andRespond(withSuccess("{\"choices\":[]}", MediaType.APPLICATION_JSON));
         server.expect(requestTo("https://openrouter.ai/api/v1/chat/completions"))
                 .andRespond(withSuccess("{\"choices\":[]}", MediaType.APPLICATION_JSON));
 

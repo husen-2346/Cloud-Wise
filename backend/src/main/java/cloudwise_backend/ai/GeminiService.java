@@ -220,98 +220,107 @@ public class GeminiService {
                 )
         );
 
-        try {
+        final int maxAttempts = 2;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                log.info("Sending AI explanation request to OpenRouter (model: openrouter/free, attempt: {}/{}).",
+                        attempt, maxAttempts);
 
-            log.info("Sending AI explanation request to OpenRouter (model: openrouter/free).");
+                JsonNode response = restClient.post()
+                        .uri("/chat/completions")
+                        .header(
+                                "Authorization",
+                                "Bearer " + apiKey
+                        )
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.APPLICATION_JSON)
+                        .body(requestBody)
+                        .retrieve()
+                        .body(JsonNode.class);
 
-            JsonNode response = restClient.post()
-                    .uri("/chat/completions")
-                    .header(
-                            "Authorization",
-                            "Bearer " + apiKey
-                    )
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .accept(MediaType.APPLICATION_JSON)
-                    .body(requestBody)
-                    .retrieve()
-                    .body(JsonNode.class);
+                if (response == null) {
+                    throw new IllegalStateException(
+                            "OpenRouter returned an empty response."
+                    );
+                }
 
-            if (response == null) {
-                throw new IllegalStateException(
-                        "OpenRouter returned an empty response."
-                );
-            }
+                if (response.has("error")) {
+                    log.error("OpenRouter returned an error response.");
+                    throw new IllegalStateException(
+                            "OpenRouter could not generate the explanation."
+                    );
+                }
 
-            if (response.has("error")) {
-                log.error("OpenRouter returned an error response.");
+                JsonNode choices = response.path("choices");
 
-                throw new IllegalStateException(
-                        "OpenRouter could not generate the explanation."
-                );
-            }
+                if (!choices.isArray() || choices.isEmpty()) {
+                    log.error("OpenRouter response contains no choices.");
+                    throw new IllegalStateException(
+                            "OpenRouter returned no generated choices."
+                    );
+                }
 
-            JsonNode choices = response.path("choices");
+                JsonNode choice = choices.path(0);
+                JsonNode message = choice.path("message");
+                JsonNode content = message.path("content");
 
-            if (!choices.isArray() || choices.isEmpty()) {
+                if (!content.isString()
+                        || content.asString("").isBlank()) {
+
+                    log.error(
+                            "OpenRouter returned no text content. Finish reason: {}",
+                            choice.path("finish_reason").asString("unknown")
+                    );
+
+                    throw new IllegalStateException(
+                            "OpenRouter returned no explanation text."
+                    );
+                }
+
+                String explanation = content.asString("").trim();
+
+                if (explanation.length() < 100) {
+                    log.warn(
+                            "OpenRouter returned an unusually short explanation: {} characters.",
+                            explanation.length()
+                    );
+                }
+
+                log.info("AI explanation generated successfully.");
+
+                return explanation;
+
+            } catch (RestClientResponseException ex) {
+                int status = ex.getStatusCode().value();
                 log.error(
-                        "OpenRouter response contains no choices."
+                        "OpenRouter request failed (attempt {}/{}). HTTP status: {}. Response: {}",
+                        attempt, maxAttempts, status, ex.getResponseBodyAsString()
                 );
-
+                if (attempt < maxAttempts && (status == 429 || status >= 500)) {
+                    continue;
+                }
                 throw new IllegalStateException(
-                        "OpenRouter returned no generated choices."
+                        "The AI explanation service is temporarily unavailable.",
+                        ex
                 );
-            }
-
-            JsonNode choice = choices.path(0);
-            JsonNode message = choice.path("message");
-            JsonNode content = message.path("content");
-
-            if (!content.isString()
-                    || content.asString("").isBlank()) {
-
-                log.error(
-                        "OpenRouter returned no text content. Finish reason: {}",
-                        choice.path("finish_reason").asString("unknown")
-                );
-
+            } catch (RestClientException ex) {
+                log.error("OpenRouter request failed due to transport/timeout error (attempt {}/{}): {}",
+                        attempt, maxAttempts, ex.getMessage());
+                if (attempt < maxAttempts) {
+                    continue;
+                }
                 throw new IllegalStateException(
-                        "OpenRouter returned no explanation text."
+                        "The AI explanation service is temporarily unavailable.",
+                        ex
                 );
+            } catch (IllegalStateException ex) {
+                if (attempt < maxAttempts) {
+                    continue;
+                }
+                throw ex;
             }
-
-            String explanation = content.asString("").trim();
-
-            if (explanation.length() < 100) {
-                log.warn(
-                        "OpenRouter returned an unusually short explanation: {} characters.",
-                        explanation.length()
-                );
-            }
-
-            log.info("AI explanation generated successfully.");
-
-            return explanation;
-
-        } catch (RestClientResponseException ex) {
-
-            log.error(
-                    "OpenRouter request failed. HTTP status: {}. Response: {}",
-                    ex.getStatusCode().value(),
-                    ex.getResponseBodyAsString()
-            );
-
-            throw new IllegalStateException(
-                    "The AI explanation service is temporarily unavailable.",
-                    ex
-            );
-        } catch (RestClientException ex) {
-
-            log.error("OpenRouter request failed due to transport/timeout error: {}", ex.getMessage());
-
-            throw new IllegalStateException(
-                    "The AI explanation service is temporarily unavailable.",
-                    ex
-            );
         }
+
+        throw new IllegalStateException("The AI explanation service is temporarily unavailable.");
     }
 }
