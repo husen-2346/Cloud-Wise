@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   FlaskConical,
@@ -65,19 +65,27 @@ export default function DemoPage() {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiExplanation, setAiExplanation] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   const loadDemo = useCallback(async () => {
     if (!token) return;
+    const reqId = ++requestSeqRef.current;
     setIsLoading(true);
     setError(null);
     try {
       const response = await fetchDemoAnalyticsOverview(token, forecastMethod, horizonDays);
-      setDemoData(response);
+      if (reqId === requestSeqRef.current) {
+        setDemoData(response);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load demo analytics.');
-      setDemoData(null);
+      if (reqId === requestSeqRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to load demo analytics.');
+        setDemoData(null);
+      }
     } finally {
-      setIsLoading(false);
+      if (reqId === requestSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   }, [token, forecastMethod, horizonDays]);
 
@@ -102,6 +110,28 @@ export default function DemoPage() {
     if (serviceNames.length === 0) return '';
     return serviceNames.includes(selectedService) ? selectedService : serviceNames[0];
   }, [serviceNames, selectedService]);
+
+  const activeForecastGroup = useMemo(() => {
+    if (!demoData || !activeService) return null;
+    return demoData.overview.forecast.serviceGroups.find((g) => g.service === activeService) ?? null;
+  }, [demoData, activeService]);
+
+  const serviceBreakdownRows = useMemo(() => {
+    if (!demoData || demoData.historicalSeries.length === 0) return [];
+    const total = demoData.totalHistoricalCost || 0;
+    return demoData.historicalSeries
+      .map((series) => {
+        const svcTotal = series.observations.reduce((sum, obs) => sum + Number(obs.amount), 0);
+        return {
+          service: series.service,
+          currency: series.currency,
+          days: series.observations.length,
+          totalCost: svcTotal,
+          sharePercent: total > 0 ? (svcTotal / total) * 100 : 0,
+        };
+      })
+      .sort((a, b) => b.totalCost - a.totalCost);
+  }, [demoData]);
 
   const combinedChartData = useMemo(() => {
     if (!demoData || !activeService) return [];
@@ -334,10 +364,19 @@ export default function DemoPage() {
       <Alert variant="warning" title="DEMO MODE — SYNTHETIC DATA">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span>
-            Simulated AWS telemetry for demonstration. These values are not from a live AWS account and
-            are never stored in PostgreSQL.
+            These results use simulated AWS telemetry for demonstration and do not represent an
+            actual AWS account.
           </span>
-          <Badge variant="pending">Synthetic Dataset</Badge>
+          <div className="flex items-center gap-2">
+            {demoData?.referenceDate && (
+              <span className="font-mono text-xs text-muted">
+                Ref: {demoData.referenceDate}
+              </span>
+            )}
+            <Badge variant="pending">
+              {demoData?.readOnly ? 'Read-Only Demo' : 'Synthetic Dataset'}
+            </Badge>
+          </div>
         </div>
       </Alert>
 
@@ -452,6 +491,10 @@ export default function DemoPage() {
 
         {isLoading ? (
           <Skeleton height="280px" width="100%" />
+        ) : activeForecastGroup && activeForecastGroup.forecast.status === 'INSUFFICIENT_DATA' ? (
+          <Alert variant="warning" title={`Insufficient Data for ${activeService} Forecast`}>
+            {activeForecastGroup.forecast.message}
+          </Alert>
         ) : (
           <div className="h-80 w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -519,6 +562,40 @@ export default function DemoPage() {
           </div>
         )}
       </Card>
+
+      {/* Service-Wise Cost Breakdown (Synthetic) */}
+      {serviceBreakdownRows.length > 0 && (
+        <Card>
+          <div className="flex items-center justify-between mb-4 pb-3 border-b border-line">
+            <div>
+              <h2 className="text-base font-semibold text-ink">
+                Service-Wise Cost Breakdown (Synthetic)
+              </h2>
+              <p className="text-xs text-muted mt-0.5">
+                21-day synthetic spend per service including billing credit adjustments.
+              </p>
+            </div>
+            <Badge variant="in-use">{serviceBreakdownRows.length} Services</Badge>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {serviceBreakdownRows.map((row) => (
+              <div
+                key={row.service}
+                className="rounded-xl border border-line bg-app p-3.5 text-xs space-y-1"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-ink">{row.service}</span>
+                  <span className="font-mono text-muted">{row.sharePercent.toFixed(1)}%</span>
+                </div>
+                <p className="text-lg font-semibold text-ink font-mono">
+                  ${row.totalCost.toFixed(2)} {row.currency}
+                </p>
+                <p className="text-[11px] text-muted">{row.days} daily observations</p>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       {/* Detected Anomalies */}
       <Card>

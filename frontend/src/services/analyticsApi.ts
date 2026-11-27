@@ -153,6 +153,10 @@ export interface DemoResourceSummary {
 
 export interface DemoAnalyticsResponse {
   demoMode: boolean;
+  dataSource: string;
+  synthetic: boolean;
+  readOnly: boolean;
+  referenceDate: string;
   dataSourceLabel: string;
   disclaimer: string;
   totalHistoricalCost: number;
