@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useAuth } from './AuthContext';
+import { fetchAwsConnections } from '../services/awsApi';
 
 export interface ConnectionMetadata {
   connectionId: number;
@@ -72,8 +73,13 @@ function getSavedConnectionsForUser(userEmail: string): {
   }
 }
 
+function extractAccountIdFromRoleArn(roleArn: string): string {
+  const match = /^arn:aws:iam::(\d{12}):role\//.exec(roleArn);
+  return match ? match[1] : '';
+}
+
 export function ConnectionsProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, token } = useAuth();
   const userEmail = user?.email?.toLowerCase() || '';
 
   const [connections, setConnections] = useState<ConnectionMetadata[]>(() =>
@@ -83,21 +89,6 @@ export function ConnectionsProvider({ children }: { children: ReactNode }) {
     useState<ConnectionMetadata | null>(() =>
       getSavedConnectionsForUser(userEmail).active,
     );
-
-  // Sync state whenever the authenticated user changes
-  useEffect(() => {
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled) return;
-      const initial = getSavedConnectionsForUser(userEmail);
-      setConnections(initial.connections);
-      setActiveConnection(initial.active);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [userEmail]);
 
   // Persist connections to localStorage when modified
   const persistConnections = useCallback(
@@ -119,6 +110,75 @@ export function ConnectionsProvider({ children }: { children: ReactNode }) {
     },
     [userEmail],
   );
+
+  // Sync state from backend (PostgreSQL source of truth) whenever user/token changes
+  useEffect(() => {
+    let cancelled = false;
+    const localInitial = getSavedConnectionsForUser(userEmail);
+
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setConnections(localInitial.connections);
+      setActiveConnection(localInitial.active);
+    });
+
+    if (!token || !userEmail) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    fetchAwsConnections(token)
+      .then((remoteList) => {
+        if (cancelled) return;
+
+        const localById = new Map(
+          localInitial.connections.map((item) => [item.connectionId, item]),
+        );
+
+        const merged: ConnectionMetadata[] = remoteList.map((remote) => {
+          const local = localById.get(remote.connectionId);
+          const accountId =
+            remote.accountId || extractAccountIdFromRoleArn(remote.roleArn);
+          const fallbackLabel = accountId
+            ? `AWS Account (${accountId.slice(-4)})`
+            : `Connection #${remote.connectionId}`;
+
+          return {
+            connectionId: remote.connectionId,
+            label: local?.label || fallbackLabel,
+            accountId,
+            roleArn: remote.roleArn,
+            status: remote.status,
+            createdAt: remote.createdAt || local?.createdAt || '',
+            externalId: local?.externalId ?? null,
+            savedLocally: false,
+          };
+        });
+
+        const activeKey = `cloudwise.activeConnection.${userEmail}`;
+        const savedActiveIdRaw = localStorage.getItem(activeKey);
+        const savedActiveId = savedActiveIdRaw ? Number(savedActiveIdRaw) : null;
+        const nextActive =
+          (savedActiveId !== null
+            ? merged.find((c) => c.connectionId === savedActiveId)
+            : null) ||
+          merged.find((c) => c.status === 'CONNECTED') ||
+          merged[0] ||
+          null;
+
+        persistConnections(merged, nextActive?.connectionId ?? null);
+        setConnections(merged);
+        setActiveConnection(nextActive);
+      })
+      .catch(() => {
+        // Keep local metadata if backend listing temporarily fails
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [token, userEmail, persistConnections]);
 
   const add = useCallback(
     (conn: Omit<ConnectionMetadata, 'savedLocally'>) => {

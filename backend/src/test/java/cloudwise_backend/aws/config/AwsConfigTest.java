@@ -15,6 +15,7 @@ class AwsConfigTest {
     void createsAllAwsClientBeansWithoutLocalAwsProfile() {
         AwsConfig config = new AwsConfig();
         ReflectionTestUtils.setField(config, "awsRegion", "ap-south-1");
+        ReflectionTestUtils.setField(config, "platformAwsProfile", "cloudwise-dev");
 
         try (StsClient stsClient = config.stsClient();
              StsClient platformStsClient = config.platformStsClient();

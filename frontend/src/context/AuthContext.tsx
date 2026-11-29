@@ -8,6 +8,12 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  ApiError,
+  AUTH_EXPIRED_EVENT,
+  TOKEN_STORAGE_KEY,
+  USER_EMAIL_STORAGE_KEY,
+  USER_NAME_STORAGE_KEY,
+  clearStoredSession,
   getCurrentUser,
   loginUser,
   registerUser,
@@ -34,44 +40,123 @@ export interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function parseJwtPayload(token: string): { sub?: string; exp?: number } | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    return JSON.parse(atob(padded)) as { sub?: string; exp?: number };
+  } catch {
+    return null;
+  }
+}
+
+function isTokenExpiredLocally(token: string): boolean {
+  const payload = parseJwtPayload(token);
+  if (!payload || typeof payload.exp !== 'number') {
+    return false;
+  }
+  return payload.exp * 1000 <= Date.now();
+}
+
+function getInitialValidToken(): string | null {
+  const savedToken = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  if (!savedToken) {
+    return null;
+  }
+  if (isTokenExpiredLocally(savedToken)) {
+    clearStoredSession();
+    return null;
+  }
+  return savedToken;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [token, setToken] = useState<string | null>(() =>
-    sessionStorage.getItem('cloudwise_token'),
-  );
-  // Initialize loading based on whether token is present in storage
+  const [token, setToken] = useState<string | null>(getInitialValidToken);
+  // Initialize loading based on whether a non-expired token is present in storage
   const [isLoading, setIsLoading] = useState<boolean>(() =>
-    Boolean(sessionStorage.getItem('cloudwise_token')),
+    Boolean(getInitialValidToken()),
   );
+
+  // Listen for genuine 401 session expiration events from authenticatedFetch
+  useEffect(() => {
+    const onAuthExpired = () => {
+      clearStoredSession();
+      setToken(null);
+      setUser(null);
+      setIsLoading(false);
+    };
+
+    window.addEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
+    return () => {
+      window.removeEventListener(AUTH_EXPIRED_EVENT, onAuthExpired);
+    };
+  }, []);
 
   // Check session on mount
   useEffect(() => {
-    const savedToken = sessionStorage.getItem('cloudwise_token');
+    const savedToken = sessionStorage.getItem(TOKEN_STORAGE_KEY);
 
-    if (!savedToken) {
+    if (!savedToken || isTokenExpiredLocally(savedToken)) {
       return;
     }
 
-    getCurrentUser(savedToken)
+    let cancelled = false;
+    const controller = new AbortController();
+
+    getCurrentUser(savedToken, controller.signal)
       .then((currentUser) => {
+        if (cancelled) return;
         const savedName =
-          sessionStorage.getItem('cloudwise_user_name') ||
+          sessionStorage.getItem(USER_NAME_STORAGE_KEY) ||
           currentUser.email.split('@')[0];
+        sessionStorage.setItem(USER_EMAIL_STORAGE_KEY, currentUser.email);
         setToken(savedToken);
         setUser({
           email: currentUser.email,
           name: savedName,
         });
       })
-      .catch(() => {
-        sessionStorage.removeItem('cloudwise_token');
-        sessionStorage.removeItem('cloudwise_user_name');
-        setToken(null);
-        setUser(null);
+      .catch((error: unknown) => {
+        if (cancelled || (error instanceof DOMException && error.name === 'AbortError')) {
+          return;
+        }
+
+        // Only clear stored session on genuine 401 (expired/invalid token)
+        if (error instanceof ApiError && error.status === 401) {
+          clearStoredSession();
+          setToken(null);
+          setUser(null);
+          return;
+        }
+
+        // Temporary network error or 5xx: preserve token and fallback user identity
+        const payload = parseJwtPayload(savedToken);
+        const fallbackEmail =
+          sessionStorage.getItem(USER_EMAIL_STORAGE_KEY) || payload?.sub || '';
+        if (fallbackEmail) {
+          const fallbackName =
+            sessionStorage.getItem(USER_NAME_STORAGE_KEY) ||
+            fallbackEmail.split('@')[0];
+          setToken(savedToken);
+          setUser({
+            email: fallbackEmail,
+            name: fallbackName,
+          });
+        }
       })
       .finally(() => {
-        setIsLoading(false);
+        if (!cancelled) {
+          setIsLoading(false);
+        }
       });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, []);
 
   const handleLogin = useCallback(
@@ -81,14 +166,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         // Verify current user with new token
         const currentUser = await getCurrentUser(response.token);
+        const displayName =
+          response.name?.trim() || currentUser.email.split('@')[0];
 
-        sessionStorage.setItem('cloudwise_token', response.token);
-        sessionStorage.setItem('cloudwise_user_name', response.name);
+        sessionStorage.setItem(TOKEN_STORAGE_KEY, response.token);
+        sessionStorage.setItem(USER_NAME_STORAGE_KEY, displayName);
+        sessionStorage.setItem(USER_EMAIL_STORAGE_KEY, currentUser.email);
 
         setToken(response.token);
         setUser({
           email: currentUser.email,
-          name: response.name,
+          name: displayName,
         });
 
         return null;
@@ -125,9 +213,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const handleLogout = useCallback(() => {
-    sessionStorage.removeItem('cloudwise_token');
-    sessionStorage.removeItem('cloudwise_user_name');
-
+    clearStoredSession();
     setToken(null);
     setUser(null);
   }, []);

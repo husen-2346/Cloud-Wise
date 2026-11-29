@@ -32,18 +32,21 @@ public class CustomerAwsConnectionInitiationService {
             CustomerAwsConnectionRequest request,
             String userEmail) {
 
-        // 1. Identify the authenticated CloudWise user
+        // 1. Validate the customer IAM Role ARN authoritatively before persisting
+        String normalizedRoleArn = AwsRoleArnValidator.normalize(request.roleArn());
+
+        // 2. Identify the authenticated CloudWise user
         User user = userRepository.findByEmail(userEmail)
                 .orElseThrow(() ->
                         new IllegalArgumentException("CloudWise user not found"));
 
-        // 2. Generate a unique External ID
+        // 3. Generate a unique External ID
         String externalId = externalIdGenerator.generate();
 
-        // 3. Create a pending AWS connection
+        // 4. Create a pending AWS connection
         AwsConnection connection = new AwsConnection();
         connection.setUser(user);
-        connection.setRoleArn(request.roleArn());
+        connection.setRoleArn(normalizedRoleArn);
         connection.setExternalId(externalId);
         connection.setStatus("PENDING");
 

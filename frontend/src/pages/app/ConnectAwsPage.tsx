@@ -31,6 +31,16 @@ import {
   Check,
 } from 'lucide-react';
 
+const IAM_ROLE_ARN_REGEX =
+  /^arn:aws:iam::(\d{12}):role\/((?:[A-Za-z0-9+=,.@_-]+\/)*[A-Za-z0-9+=,.@_-]{1,64})$/;
+
+const DEFAULT_ROLE_NAME = 'CloudWiseCustomerRole';
+
+function extractRoleNameFromArn(roleArn: string): string {
+  const match = IAM_ROLE_ARN_REGEX.exec(roleArn.trim());
+  return match ? match[2] : DEFAULT_ROLE_NAME;
+}
+
 export default function ConnectAwsPage() {
   const { token } = useAuth();
   const { connections, add, update, setActive } = useConnections();
@@ -58,10 +68,19 @@ export default function ConnectAwsPage() {
   const [accountId, setAccountId] = useState(
     () => matchedInitialConnection?.accountId || '',
   );
+  const [roleNameInput, setRoleNameInput] = useState(() =>
+    matchedInitialConnection?.roleArn
+      ? extractRoleNameFromArn(matchedInitialConnection.roleArn)
+      : DEFAULT_ROLE_NAME,
+  );
+  const [roleArnInput, setRoleArnInput] = useState(
+    () => matchedInitialConnection?.roleArn || '',
+  );
   const [connectionName, setConnectionName] = useState(
     () => matchedInitialConnection?.label || '',
   );
   const [accountError, setAccountError] = useState('');
+  const [roleArnError, setRoleArnError] = useState('');
   const [isInitiating, setIsInitiating] = useState(false);
   const [initiateError, setInitiateError] = useState<string | null>(null);
 
@@ -134,12 +153,18 @@ export default function ConnectAwsPage() {
     { id: 3, title: 'Verify connection', description: 'Test STS assume-role' },
   ];
 
-  // Derived role ARN
-  const derivedRoleArn = accountId
-    ? `arn:aws:iam::${accountId}:role/CloudWiseCustomerRole`
-    : 'arn:aws:iam::<account-id>:role/CloudWiseCustomerRole';
+  // Effective role ARN (either directly entered or built from Account ID + Role Name)
+  const effectiveRoleArn = roleArnInput.trim()
+    ? roleArnInput.trim()
+    : accountId && roleNameInput.trim()
+      ? `arn:aws:iam::${accountId}:role/${roleNameInput.trim()}`
+      : '';
 
-  // Step 1: Account ID validation
+  const selectedRoleName = selectedConnection?.roleArn
+    ? extractRoleNameFromArn(selectedConnection.roleArn)
+    : roleNameInput.trim() || DEFAULT_ROLE_NAME;
+
+  // Step 1: Account ID & Role ARN validation
   const validateAccountId = (val: string): boolean => {
     if (!val) {
       setAccountError('AWS Account ID is required.');
@@ -153,12 +178,64 @@ export default function ConnectAwsPage() {
     return true;
   };
 
+  const validateRoleArn = (arn: string): boolean => {
+    if (!arn) {
+      setRoleArnError('IAM Role ARN is required.');
+      return false;
+    }
+    if (!IAM_ROLE_ARN_REGEX.test(arn)) {
+      setRoleArnError(
+        'Enter a valid AWS IAM Role ARN (e.g. arn:aws:iam::123456789012:role/CloudWiseReadOnlyRole).',
+      );
+      return false;
+    }
+    setRoleArnError('');
+    return true;
+  };
+
   const handleAccountIdChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    // Only allow numbers and limit to 12 digits
     const cleaned = e.target.value.replace(/\D/g, '').slice(0, 12);
     setAccountId(cleaned);
+    const trimmedRole = roleNameInput.trim();
+    if (cleaned && trimmedRole) {
+      setRoleArnInput(`arn:aws:iam::${cleaned}:role/${trimmedRole}`);
+    } else if (!cleaned) {
+      setRoleArnInput('');
+    }
     if (accountError) {
       validateAccountId(cleaned);
+    }
+    if (roleArnError) {
+      setRoleArnError('');
+    }
+    if (initiateError) {
+      setInitiateError(null);
+    }
+  };
+
+  const handleRoleNameChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const nextRole = e.target.value.trimStart();
+    setRoleNameInput(nextRole);
+    if (accountId && nextRole.trim()) {
+      setRoleArnInput(`arn:aws:iam::${accountId}:role/${nextRole.trim()}`);
+    }
+    if (roleArnError) {
+      setRoleArnError('');
+    }
+    if (initiateError) {
+      setInitiateError(null);
+    }
+  };
+
+  const handleRoleArnChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const nextArn = e.target.value;
+    setRoleArnInput(nextArn);
+    const match = IAM_ROLE_ARN_REGEX.exec(nextArn.trim());
+    if (match) {
+      setAccountId(match[1]);
+      setRoleNameInput(match[2]);
+      setAccountError('');
+      setRoleArnError('');
     }
     if (initiateError) {
       setInitiateError(null);
@@ -170,24 +247,27 @@ export default function ConnectAwsPage() {
     e.preventDefault();
     if (!token) return;
 
-    if (!validateAccountId(accountId)) {
+    const arnToSubmit = effectiveRoleArn;
+    const arnValid = validateRoleArn(arnToSubmit);
+    const match = IAM_ROLE_ARN_REGEX.exec(arnToSubmit);
+    const extractedAccountId = match ? match[1] : accountId;
+
+    if (!arnValid || !validateAccountId(extractedAccountId)) {
       return;
     }
 
     setIsInitiating(true);
     setInitiateError(null);
 
-    const roleArn = `arn:aws:iam::${accountId}:role/CloudWiseCustomerRole`;
-
     try {
-      const response = await initiateConnection(token, roleArn);
+      const response = await initiateConnection(token, arnToSubmit);
 
       const label =
-        connectionName.trim() || `AWS Account (${accountId.slice(-4)})`;
+        connectionName.trim() || `AWS Account (${extractedAccountId.slice(-4)})`;
 
       const newConn: ConnectionMetadata = {
         connectionId: response.connectionId,
-        accountId: accountId,
+        accountId: extractedAccountId,
         roleArn: response.roleArn,
         externalId: response.externalId,
         status: response.status || 'PENDING',
@@ -372,6 +452,30 @@ export default function ConnectAwsPage() {
                   />
 
                   <Input
+                    label="IAM Role Name or Path"
+                    id="awsRoleName"
+                    name="awsRoleName"
+                    type="text"
+                    placeholder="CloudWiseCustomerRole"
+                    value={roleNameInput}
+                    onChange={handleRoleNameChange}
+                    helperText="Defaults to CloudWiseCustomerRole. Supports custom role names (e.g. CloudWiseReadOnlyRole) or paths."
+                  />
+
+                  <Input
+                    label="Complete IAM Role ARN"
+                    id="awsRoleArn"
+                    name="awsRoleArn"
+                    type="text"
+                    placeholder="arn:aws:iam::123456789012:role/CloudWiseReadOnlyRole"
+                    value={effectiveRoleArn}
+                    onChange={handleRoleArnChange}
+                    error={roleArnError}
+                    helperText="Enter a full IAM Role ARN directly, or auto-build it from Account ID + Role Name above."
+                    required
+                  />
+
+                  <Input
                     label="Connection display name (Optional)"
                     id="connectionName"
                     name="connectionName"
@@ -382,19 +486,13 @@ export default function ConnectAwsPage() {
                     helperText="Used only for display in your browser."
                   />
 
-                  <CopyField
-                    label="Derived IAM Role ARN"
-                    value={derivedRoleArn}
-                    helperText="CloudWise connects using this standard role name. Read-only."
-                  />
-
                   <div className="pt-4 border-t border-line flex items-center justify-end">
                     <Button
                       type="submit"
                       variant="primary"
                       size="lg"
                       isLoading={isInitiating}
-                      disabled={isInitiating || accountId.length !== 12}
+                      disabled={isInitiating || !IAM_ROLE_ARN_REGEX.test(effectiveRoleArn)}
                       rightIcon={<ArrowRight size={18} />}
                     >
                       Generate External ID
@@ -484,7 +582,7 @@ export default function ConnectAwsPage() {
                           Under "Options", check <strong>Require external ID</strong> and enter the value below.
                         </li>
                         <li>
-                          Set the role name to exactly: <code className="font-mono font-semibold text-ink">CloudWiseCustomerRole</code>.
+                          Set the role name to match your configured ARN: <code className="font-mono font-semibold text-ink">{selectedRoleName}</code>.
                         </li>
                         <li>Attach the required read-only policies.</li>
                       </ol>
@@ -502,9 +600,9 @@ export default function ConnectAwsPage() {
                     {/* Role Name CopyField */}
                     <div className="mb-5">
                       <CopyField
-                        label="Role Name"
-                        value="CloudWiseCustomerRole"
-                        helperText="The role name must match exactly."
+                        label="Role Name / Path"
+                        value={selectedRoleName}
+                        helperText="The role name in AWS must match your configured Role ARN."
                       />
                     </div>
 
@@ -617,7 +715,7 @@ export default function ConnectAwsPage() {
                       variant="error"
                       title="Connection Verification Failed"
                     >
-                      CloudWise could not assume the specified role in your AWS account.
+                      {verifyError}
                     </Alert>
 
                     {/* Troubleshooting Checklist */}
@@ -629,7 +727,7 @@ export default function ConnectAwsPage() {
                       <ul className="space-y-2 text-xs sm:text-sm text-body">
                         <li className="flex items-start gap-2">
                           <span className="text-muted font-bold">&bull;</span>
-                          <span>The role name is exactly <code className="font-mono text-ink">CloudWiseCustomerRole</code>.</span>
+                          <span>The role ARN matches <code className="font-mono text-ink">{selectedConnection.roleArn}</code>.</span>
                         </li>
                         <li className="flex items-start gap-2">
                           <span className="text-muted font-bold">&bull;</span>

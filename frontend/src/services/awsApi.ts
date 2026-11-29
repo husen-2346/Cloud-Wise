@@ -32,6 +32,21 @@ export interface CustomerAwsConnectionResponse {
   status: string;
 }
 
+export interface AwsConnectionSummary {
+  connectionId: number;
+  accountId: string | null;
+  roleArn: string;
+  status: string;
+  createdAt: string;
+}
+
+export async function fetchAwsConnections(
+  token: string,
+): Promise<AwsConnectionSummary[]> {
+  const response = await authenticatedFetch('/api/aws/connections', token);
+  return handleApiResponse<AwsConnectionSummary[]>(response);
+}
+
 export interface Ec2InstanceResponse {
   instanceId: string;
   instanceType: string;
@@ -130,11 +145,10 @@ export async function initiateConnection(
   token: string,
   roleArn: string,
 ): Promise<CustomerAwsConnectionInitiationResponse> {
-  const response = await fetch('/api/aws/connections/initiate', {
+  const response = await authenticatedFetch('/api/aws/connections/initiate', token, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ roleArn }),
   });
@@ -150,22 +164,13 @@ export async function verifyConnection(
   token: string,
   connectionId: number,
 ): Promise<CustomerAwsConnectionResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/aws/connections/${connectionId}/verify`,
+    token,
     {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
     },
   );
-
-  if (response.status === 401) {
-    sessionStorage.removeItem('cloudwise_token');
-    sessionStorage.removeItem('cloudwise_user_name');
-    window.location.reload();
-    throw new Error('Your session has expired. Please log in again.');
-  }
 
   return handleApiResponse<CustomerAwsConnectionResponse>(response);
 }
@@ -276,12 +281,13 @@ export async function syncResources(
   token: string,
   connectionId: number,
 ): Promise<ResourceSyncResult> {
-  const response = await fetch(`/api/aws/connections/${connectionId}/sync/resources`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
+  const response = await authenticatedFetch(
+    `/api/aws/connections/${connectionId}/sync/resources`,
+    token,
+    {
+      method: 'POST',
     },
-  });
+  );
 
   return handleApiResponse<ResourceSyncResult>(response);
 }
@@ -296,13 +302,11 @@ export async function syncCosts(
   endDate: string,
 ): Promise<CostSyncResult> {
   const params = new URLSearchParams({ startDate, endDate });
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/aws/connections/${connectionId}/sync/costs?${params.toString()}`,
+    token,
     {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
     },
   );
 
@@ -320,13 +324,11 @@ export async function syncCpuMetrics(
   endTime: string,
 ): Promise<MetricSyncResult> {
   const params = new URLSearchParams({ instanceId, startTime, endTime });
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/aws/connections/${connectionId}/sync/cloudwatch/cpu?${params.toString()}`,
+    token,
     {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
     },
   );
 

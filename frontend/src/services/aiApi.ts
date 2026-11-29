@@ -1,3 +1,5 @@
+import { authenticatedFetch } from './authApi';
+
 export interface ExplainAnalysisRequest {
   context: string;
 }
@@ -17,11 +19,10 @@ export async function explainAnalysis(
     throw new Error('Analysis context is required.');
   }
 
-  const response = await fetch('/api/ai/explain', {
+  const response = await authenticatedFetch('/api/ai/explain', token, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ context }),
   });

@@ -6,7 +6,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProviderChain;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.ec2.Ec2Client;
@@ -19,8 +21,18 @@ public class AwsConfig {
     @Value("${cloudwise.aws.region:ap-south-1}")
     private String awsRegion;
 
+    @Value("${cloudwise.aws.platform-profile:cloudwise-dev}")
+    private String platformAwsProfile;
+
     private AwsCredentialsProvider credentialsProvider() {
-        return DefaultCredentialsProvider.create();
+        return AwsCredentialsProviderChain.builder()
+                .addCredentialsProvider(DefaultCredentialsProvider.create())
+                .addCredentialsProvider(
+                        ProfileCredentialsProvider.builder()
+                                .profileName(platformAwsProfile)
+                                .build()
+                )
+                .build();
     }
 
     @Bean
